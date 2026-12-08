@@ -131,6 +131,8 @@ fun ConversationScreen(
                 rmsLevel = 0f
                 conversationViewModel.onSpeechResult(text, audioFilePath)
             },
+            onSpeechSegmentEnded = { conversationViewModel.playStopTone(scoManager.isCallModeConfirmed) },
+            onBlankTranscript = { conversationViewModel.playStartTone(scoManager.isCallModeConfirmed) },
             onError = { error ->
                 Log.w(TAG, "Speech error: $error")
                 rmsLevel = 0f
@@ -190,9 +192,14 @@ fun ConversationScreen(
                 isPlaybackPaused = false
                 audioManager.requestAudioFocus(audioFocusRequest)
                 context.startForegroundService(Intent(context, ConversationService::class.java))
+                // The order matters for a Bluetooth headset: it switches to call mode when
+                // scoManager.start() is called and drops sounds played while it is switching, so
+                // the start tone comes last, after the mode change and the recorder.
                 scoManager.start(audioManager)
                 speechManager.preferredInputDevice = scoManager.preferredInputDevice
-                speechManager.startListening()
+                if (speechManager.startListening()) {
+                    conversationViewModel.playStartTone(scoManager.isCallModeConfirmed)
+                }
             }
             ConversationState.Speaking -> {
                 replayPlayer?.stop()

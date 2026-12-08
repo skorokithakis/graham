@@ -3,15 +3,28 @@ package com.stavros.graham
 import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioTrack
+import android.os.SystemClock
+import android.util.Log
 import kotlin.math.PI
 import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
+private const val TAG = "TonePlayer"
 private const val SAMPLE_RATE = 44100
 
-private val AUDIO_ATTRIBUTES = AudioAttributes.Builder()
+// Time allowed for the playback head to reach the end of the buffer beyond the tone's own duration.
+private const val PLAYBACK_DEADLINE_MARGIN_MS = 1000L
+
+private val MEDIA_ATTRIBUTES = AudioAttributes.Builder()
     .setUsage(AudioAttributes.USAGE_MEDIA)
+    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+    .build()
+
+private val CALL_MODE_ATTRIBUTES = AudioAttributes.Builder()
+    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
     .build()
 
@@ -39,9 +52,14 @@ private fun generateSweep(startFrequencyHz: Double, endFrequencyHz: Double, dura
     return samples
 }
 
-private fun playAndRelease(samples: ShortArray) {
+private fun playAndRelease(samples: ShortArray, attributes: AudioAttributes) {
+    // The playback head can stop advancing when the audio route changes under the track. The
+    // wait below holds the shared tone lock and the transcript waits on it, so it must give up
+    // eventually or one stuck track would block the conversation and every later tone. The
+    // margin is generous compared with the polling interval and was not measured on a device.
+    val playbackDeadline = SystemClock.elapsedRealtime() + samples.size * 1000L / SAMPLE_RATE + PLAYBACK_DEADLINE_MARGIN_MS
     val track = AudioTrack.Builder()
-        .setAudioAttributes(AUDIO_ATTRIBUTES)
+        .setAudioAttributes(attributes)
         .setAudioFormat(
             AudioFormat.Builder()
                 .setSampleRate(SAMPLE_RATE)
@@ -58,6 +76,10 @@ private fun playAndRelease(samples: ShortArray) {
         // MODE_STATIC plays the entire buffer once; we wait for the playhead to reach
         // the end so the caller blocks until the tone is fully audible before returning.
         while (track.playbackHeadPosition < samples.size) {
+            if (SystemClock.elapsedRealtime() >= playbackDeadline) {
+                Log.w(TAG, "Playback head stopped at ${track.playbackHeadPosition} of ${samples.size} samples; stopping the tone early")
+                break
+            }
             Thread.sleep(10)
         }
         track.stop()
@@ -67,19 +89,45 @@ private fun playAndRelease(samples: ShortArray) {
 }
 
 object TonePlayer {
-    // Short confirmation beep played when speech is received or TTS finishes.
-    suspend fun playAckTone() {
-        val samples = generateSine(frequencyHz = 880.0, durationMs = 200)
-        withContext(Dispatchers.IO) {
-            playAndRelease(samples)
-        }
+    // Each tone owns its own AudioTrack, so two tones playing at once would be summed by the
+    // audio mixer and be heard as a chord. Tones are requested from different coroutines (the
+    // screen, the recording loop and the view model), so the only way to keep them apart is to
+    // serialise them here.
+    private val toneMutex = Mutex()
+
+    // Higher of the two turn tones. Marks the start of the user's turn: the microphone is live.
+    suspend fun playStartTone(callModeActive: Boolean) {
+        play(generateSine(frequencyHz = 880.0, durationMs = 200), "Start tone", callModeActive)
     }
 
-    // Descending tone played on /stop to signal end of conversation, distinct from the ack beep.
+    // Lower of the two turn tones. Marks the end of the user's turn: the VAD closed a speech
+    // segment and transcription is starting.
+    suspend fun playStopTone(callModeActive: Boolean) {
+        play(generateSine(frequencyHz = 660.0, durationMs = 200), "Stop tone", callModeActive)
+    }
+
+    // Descending tone played on /stop to signal end of conversation, distinct from the turn tones.
+    // It always plays as media: it sounds when Listening has ended and the headset is back in
+    // media mode, and routing it as communication then would send it to the earpiece.
     suspend fun playHangupTone() {
-        val samples = generateSweep(startFrequencyHz = 880.0, endFrequencyHz = 440.0, durationMs = 500)
+        play(generateSweep(startFrequencyHz = 880.0, endFrequencyHz = 440.0, durationMs = 500), "Hangup tone", false)
+    }
+
+    // While a Bluetooth headset is in call mode, only the communication usage follows the call
+    // channel; media usage stays on the media channel, which the headset has left. Without call
+    // mode the communication usage would go to the phone earpiece instead of the speaker, so the
+    // caller says which of the two applies for each tone.
+    private suspend fun play(samples: ShortArray, toneName: String, callModeActive: Boolean) {
+        val attributes = if (callModeActive) CALL_MODE_ATTRIBUTES else MEDIA_ATTRIBUTES
         withContext(Dispatchers.IO) {
-            playAndRelease(samples)
+            // The lock is taken and released inside the same dispatcher block as the playback, so
+            // the track is always released before the lock is. If the lock were held by the caller
+            // instead, a cancelled caller could free it while its track was still audible and the
+            // next tone would overlap it.
+            toneMutex.withLock {
+                playAndRelease(samples, attributes)
+            }
         }
+        Log.d(TAG, "$toneName done at ${SystemClock.elapsedRealtime()}ms (callMode=$callModeActive)")
     }
 }

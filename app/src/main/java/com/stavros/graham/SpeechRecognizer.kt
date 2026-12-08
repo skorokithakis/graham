@@ -5,6 +5,7 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.os.SystemClock
 import android.util.Log
 import com.k2fsa.sherpa.onnx.OfflineModelConfig
 import com.k2fsa.sherpa.onnx.OfflineNemoEncDecCtcModelConfig
@@ -18,7 +19,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -35,9 +38,21 @@ private const val SAMPLE_RATE = 16000
 // Silero VAD expects exactly 512 samples per window at 16kHz.
 private const val VAD_WINDOW_SIZE = 512
 
+/**
+ * @param onResult called on the main thread with the text of a transcribed speech segment.
+ * @param onSpeechSegmentEnded called on the main thread when the VAD closes a speech segment and
+ * a segment is queued, at the same moment transcription begins. It is suspending and the
+ * transcription results are delivered only after it has returned.
+ * @param onBlankTranscript called on the main thread after [onSpeechSegmentEnded] has returned,
+ * when every queued segment transcribed to blank text and listening continues.
+ * @param onError called on the main thread when listening has to stop.
+ * @param onRmsChanged called on the main thread with the loudness of the last audio window.
+ */
 class SpeechRecognizer(
     private val context: Context,
     private val onResult: (String, String?) -> Unit,
+    private val onSpeechSegmentEnded: suspend () -> Unit,
+    private val onBlankTranscript: suspend () -> Unit,
     private val onError: (String) -> Unit,
     private val onRmsChanged: (Float) -> Unit,
 ) {
@@ -102,19 +117,24 @@ class SpeechRecognizer(
         Log.d(TAG, "OfflineRecognizer initialized")
     }
 
-    fun startListening() {
+    /**
+     * Returns true only when this call started the recorder. Failures are reported through
+     * [onError] and return false, so the caller can play a tone for a live microphone without
+     * beeping when recording never began.
+     */
+    fun startListening(): Boolean {
         if (isListening) {
             Log.w(TAG, "startListening() called while already listening; ignoring")
-            return
+            return false
         }
 
         val currentVad = vad ?: run {
             onError("SpeechRecognizer not initialized")
-            return
+            return false
         }
         val currentRecognizer = recognizer ?: run {
             onError("SpeechRecognizer not initialized")
-            return
+            return false
         }
 
         val minBufferSize = AudioRecord.getMinBufferSize(
@@ -144,7 +164,7 @@ class SpeechRecognizer(
         if (record.state != AudioRecord.STATE_INITIALIZED) {
             record.release()
             onError("AudioRecord failed to initialize")
-            return
+            return false
         }
 
         preferredInputDevice?.let { device ->
@@ -155,11 +175,12 @@ class SpeechRecognizer(
         audioRecord = record
         isListening = true
         record.startRecording()
-        Log.d(TAG, "AudioRecord started; routedDevice=${record.routedDevice?.let { "${it.productName} type=${it.type}" } ?: "null"}")
+        Log.d(TAG, "Recorder started at ${SystemClock.elapsedRealtime()}ms; routedDevice=${record.routedDevice?.let { "${it.productName} type=${it.type}" } ?: "null"}")
 
         recordingJob = scope.launch {
             runRecordingLoop(record, currentVad, currentRecognizer)
         }
+        return true
     }
 
     private suspend fun runRecordingLoop(
@@ -187,11 +208,13 @@ class SpeechRecognizer(
                 val isSpeechNow = currentVad.isSpeechDetected()
 
                 if (wasSpeechDetected && !isSpeechNow) {
-                    // Speech segment just ended; drain any buffered segments.
-                    while (!currentVad.empty()) {
-                        val segment = currentVad.front()
-                        currentVad.pop()
-                        transcribeSegment(segment.samples, currentRecognizer)
+                    val speechEndedAt = SystemClock.elapsedRealtime()
+                    // Speech segment just ended. The VAD can flip to silence without having kept a
+                    // segment (the sound was shorter than its minimum speech duration), and that is
+                    // not the end of anything the user said, so nothing is signalled then.
+                    if (!currentVad.empty()) {
+                        Log.d(TAG, "VAD speech end at ${speechEndedAt}ms")
+                        handleSpeechEnd(currentVad, currentRecognizer)
                     }
                     currentVad.reset()
                 }
@@ -208,8 +231,42 @@ class SpeechRecognizer(
         }
     }
 
-    private suspend fun transcribeSegment(samples: FloatArray, currentRecognizer: OfflineRecognizer) {
-        Log.d(TAG, "Transcribing segment of ${samples.size} samples")
+    // Drains the segments the VAD queued for one utterance. The stop tone and the transcription
+    // run at the same time, because waiting for the tone before transcribing would add its whole
+    // length to every turn. The results are still held back until the tone has ended: delivering
+    // one switches the conversation to Sending, and the screen then takes the headset out of
+    // Bluetooth call mode, which would cut the tone off.
+    private suspend fun handleSpeechEnd(currentVad: Vad, currentRecognizer: OfflineRecognizer) {
+        coroutineScope {
+            val stopTone = async { withContext(Dispatchers.Main) { onSpeechSegmentEnded() } }
+
+            var hasTranscript = false
+            while (!currentVad.empty()) {
+                val segment = currentVad.front()
+                currentVad.pop()
+                val transcript = transcribeSegment(segment.samples, currentRecognizer)
+                if (transcript == null) continue
+                hasTranscript = true
+                stopTone.await()
+                withContext(Dispatchers.Main) { onResult(transcript.text, transcript.audioFilePath) }
+            }
+
+            // Nothing usable came out, so the recognizer keeps listening. The user has heard a stop
+            // tone that turned out to be wrong, and the start tone corrects that once the stop tone
+            // has ended, so the two never overlap.
+            if (!hasTranscript) {
+                stopTone.await()
+                withContext(Dispatchers.Main) { onBlankTranscript() }
+            }
+        }
+    }
+
+    private class Transcript(val text: String, val audioFilePath: String)
+
+    // Returns null when the segment transcribes to blank text.
+    private suspend fun transcribeSegment(samples: FloatArray, currentRecognizer: OfflineRecognizer): Transcript? {
+        val startedAt = SystemClock.elapsedRealtime()
+        Log.d(TAG, "Transcribing segment of ${samples.size} samples at ${startedAt}ms")
         val audioFilePath = writeSttLog(samples)
         val stream = currentRecognizer.createStream()
         try {
@@ -217,9 +274,10 @@ class SpeechRecognizer(
             currentRecognizer.decode(stream)
             val text = currentRecognizer.getResult(stream).text.trim()
             Log.d(TAG, "Transcription result: '$text'")
-            if (text.isNotBlank()) {
-                withContext(Dispatchers.Main) { onResult(text, audioFilePath) }
-            }
+            val finishedAt = SystemClock.elapsedRealtime()
+            Log.d(TAG, "Transcription done at ${finishedAt}ms (took ${finishedAt - startedAt}ms)")
+            if (text.isNotBlank()) return Transcript(text, audioFilePath)
+            return null
         } finally {
             stream.release()
         }

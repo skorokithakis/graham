@@ -48,9 +48,6 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         )
         _state.value = ConversationState.Sending
         viewModelScope.launch {
-            if (tonesEnabled) TonePlayer.playAckTone()
-        }
-        viewModelScope.launch {
             try {
                 val response = chatClient.sendMessage(trimmedText)
                 onBotResponse(response)
@@ -104,9 +101,22 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             pendingStop = false
             performHangup()
         } else {
-            if (tonesEnabled) viewModelScope.launch { TonePlayer.playAckTone() }
             _state.value = ConversationState.Listening
         }
+    }
+
+    // The turn tones are played from the caller's coroutine instead of being launched from here,
+    // because each one has to be over before the caller's next step: the start tone follows the
+    // recorder starting, and the stop tone has to end before the blank-transcript start tone and
+    // before the recognizer leaves Listening for Sending.
+    // callModeActive says whether the headset is in Bluetooth call mode, which decides where the
+    // tone is played.
+    suspend fun playStartTone(callModeActive: Boolean) {
+        if (tonesEnabled) TonePlayer.playStartTone(callModeActive)
+    }
+
+    suspend fun playStopTone(callModeActive: Boolean) {
+        if (tonesEnabled) TonePlayer.playStopTone(callModeActive)
     }
 
     private fun performHangup() {
