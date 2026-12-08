@@ -1,10 +1,10 @@
 # Graham
 
-Graham turns your Android phone into a fast, private voice interface for
-whatever backend you want to talk to. You speak naturally, Graham transcribes
-your words on-device with Parakeet, sends the transcript to your server, and
-answers out loud with Piper TTS. The heavy lifting stays on the phone; only the
-final chat request leaves the device.
+Graham turns your Android phone into a fast voice interface for whatever
+backend you want to talk to. You speak naturally, Graham streams your words
+to Soniox for transcription, sends the transcript to your server, and answers
+out loud with Piper TTS on the phone. Only the chat request and the audio for
+transcription leave the device.
 
 <img src="misc/screenshot.png" alt="Graham conversation screenshot" width="300">
 
@@ -16,9 +16,9 @@ giving up control over where their data goes.
 - **Feels conversational, not push-to-talk clunky**: speech detection listens
   for when you are done, sends the turn automatically, speaks the reply, and
   drops straight back into listening for the next one.
-- **Keeps more of your data local**: speech recognition and text-to-speech run
-  on-device, so your raw audio does not need to be shipped off for basic voice
-  handling.
+- **Keeps replies on your phone**: speech detection and text-to-speech run
+  on-device. Speech recognition is done by Soniox, so your speech is sent to
+  Soniox for transcription.
 - **Fits your backend instead of forcing theirs**: point Graham at any HTTP
   endpoint, shape the request body with a template, and even use URL-embedded
   basic auth when needed.
@@ -33,7 +33,9 @@ giving up control over where their data goes.
 
 1. Press **Start** to begin a conversation.
 2. Speak naturally. Silero VAD detects when you stop talking.
-3. Your speech is transcribed by Parakeet TDT-CTC 110M via sherpa-onnx.
+3. Your speech is transcribed by Soniox's real-time `stt-rt-v6` model over a
+   WebSocket. The audio is streamed while you speak, so the transcript is ready
+   shortly after you stop talking.
 4. The transcript is POSTed to your configured server URL.
 5. The server's response is spoken back with Piper TTS.
 6. The app listens again automatically for your next turn.
@@ -58,8 +60,7 @@ building:
 ./download-models.sh
 ```
 
-This downloads Parakeet TDT-CTC 110M, Silero VAD, Piper TTS, and the sherpa-onnx
-AAR.
+This downloads Silero VAD, Piper TTS, and the sherpa-onnx AAR.
 
 ### Configuration
 
@@ -68,13 +69,18 @@ In the app, open the drawer and tap **Settings** to configure:
 - **Server URL**: The HTTP endpoint that receives transcripts.
 - **Body template**: The JSON body sent to the server. Use `$transcript` as a
   placeholder for the transcribed text.
+- **Soniox API key**: The key used to transcribe speech. Speech recognition
+  needs the network, so listening does not start without a key.
+- **Soniox region**: The region your Soniox key belongs to (`eu` by default;
+  `us` or an empty value uses Soniox's default endpoint). It has to be a
+  single name made of letters, digits and hyphens.
 - **TTS speed**: Tune the speaking rate to feel more natural for your use case.
 - **Tones**: Enable or disable the app's audio cues.
 
 The server should return a JSON object with a `response` field, or plain text.
 
 There are also built-in **About** and **Model status** screens so you can verify
-the speech and TTS assets are installed correctly.
+the speech detection and TTS assets are installed correctly.
 
 ### Building
 
@@ -86,6 +92,6 @@ the speech and TTS assets are installed correctly.
 ## Stack
 
 - Kotlin, Jetpack Compose, Material 3
-- sherpa-onnx for both STT (Parakeet TDT-CTC 110M) and TTS (Piper)
-- Silero VAD for speech boundary detection
-- OkHttp for the chat backend
+- sherpa-onnx for TTS (Piper) and for running Silero VAD on-device
+- Soniox real-time speech-to-text over a WebSocket
+- OkHttp for the chat backend and the Soniox connection

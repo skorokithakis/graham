@@ -50,7 +50,7 @@ fun AboutScreen() {
         )
 
         Text(
-            text = "Graham — on-device voice assistant.",
+            text = "Graham — voice assistant. Speech is transcribed by Soniox and replies are spoken on the device.",
             style = MaterialTheme.typography.bodyLarge,
         )
 
@@ -74,7 +74,7 @@ fun AboutScreen() {
         )
         listOf(
             "UI: Jetpack Compose + Material 3",
-            "STT: sherpa-onnx Parakeet TDT-CTC 110M + Silero VAD",
+            "STT: Soniox stt-rt-v6 over a WebSocket + on-device Silero VAD",
             "TTS: sherpa-onnx Piper VITS (en_US-amy-medium)",
             "HTTP: OkHttp 4",
         ).forEach { line ->
@@ -91,11 +91,9 @@ fun ModelStatusScreen() {
     val context = LocalContext.current
 
     // All checks are pure filesystem reads; no async work is needed.
-    val asrStatuses = remember {
-        val directory = File(context.filesDir, "parakeet-tdt-ctc-110m")
+    val voiceActivityStatuses = remember {
+        val directory = File(context.filesDir, "silero-vad")
         listOf(
-            "model.onnx",
-            "tokens.txt",
             "silero_vad.onnx",
         ).map { filename ->
             val file = File(directory, filename)
@@ -137,7 +135,6 @@ fun ModelStatusScreen() {
     // not accessible at runtime.
     val sherpaStatuses = remember {
         listOf(
-            "com.k2fsa.sherpa.onnx.OfflineRecognizer",
             "com.k2fsa.sherpa.onnx.OfflineTts",
             "com.k2fsa.sherpa.onnx.Vad",
         ).map { className ->
@@ -170,7 +167,7 @@ fun ModelStatusScreen() {
             style = MaterialTheme.typography.headlineMedium,
         )
 
-        ModelSection(title = "Parakeet (filesDir/parakeet-tdt-ctc-110m)", statuses = asrStatuses)
+        ModelSection(title = "Silero VAD (filesDir/silero-vad)", statuses = voiceActivityStatuses)
         ModelSection(
             title = "Piper (filesDir/vits-piper-en_US-amy-medium)",
             statuses = piperStatuses,

@@ -33,6 +33,8 @@ fun SettingsScreen(onSave: () -> Unit) {
     var bodyTemplate by remember { mutableStateOf(settings.bodyTemplate) }
     var ttsSpeed by remember { mutableFloatStateOf(settings.ttsSpeed) }
     var tonesEnabled by remember { mutableStateOf(settings.tonesEnabled) }
+    var sonioxApiKey by remember { mutableStateOf(settings.sonioxApiKey) }
+    var sonioxRegion by remember { mutableStateOf(settings.sonioxRegion) }
 
     Column(
         modifier = Modifier
@@ -59,6 +61,22 @@ fun SettingsScreen(onSave: () -> Unit) {
             label = { Text("Body template") },
             modifier = Modifier.fillMaxWidth(),
             minLines = 3,
+        )
+
+        OutlinedTextField(
+            value = sonioxApiKey,
+            onValueChange = { sonioxApiKey = it },
+            label = { Text("Soniox API key") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+        )
+
+        OutlinedTextField(
+            value = sonioxRegion,
+            onValueChange = { sonioxRegion = it },
+            label = { Text("Soniox region") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
         )
 
         Text(text = "TTS speed: ${"%.2f".format(ttsSpeed)}x")
@@ -94,6 +112,8 @@ fun SettingsScreen(onSave: () -> Unit) {
                 settings.bodyTemplate = bodyTemplate
                 settings.ttsSpeed = ttsSpeed
                 settings.tonesEnabled = tonesEnabled
+                settings.sonioxApiKey = sonioxApiKey
+                settings.sonioxRegion = sonioxRegion
                 onSave()
             },
             enabled = serverUrl.isNotEmpty() && bodyTemplate.isNotEmpty(),

@@ -17,13 +17,13 @@
 | `androidx.lifecycle:lifecycle-viewmodel-compose` | 2.8.7 | ViewModel in Compose |
 | `androidx.compose:compose-bom` | 2024.12.01 | Compose BOM |
 | `androidx.compose.material3:material3` | (BOM-managed) | Material 3 UI |
-| `com.squareup.okhttp3:okhttp` | 4.12.0 | HTTP client for chat server |
+| `com.squareup.okhttp3:okhttp` | 4.12.0 | HTTP client for chat server; WebSocket client for Soniox |
 | `com.mikepenz:multiplatform-markdown-renderer-m3` | 0.27.0 | Renders Markdown in bot message bubbles |
-| `sherpa-onnx-1.12.32.aar` | 1.12.32 (local) | On-device STT + TTS via ONNX runtime (k2-fsa/sherpa-onnx) |
+| `sherpa-onnx-1.12.32.aar` | 1.12.32 (local) | On-device TTS and voice activity detection via ONNX runtime (k2-fsa/sherpa-onnx) |
 
 ### Speech / audio
 
-- **STT:** On-device Parakeet TDT-CTC 110M via sherpa-onnx `OfflineRecognizer` (`OfflineNemoEncDecCtcModelConfig`), with Silero VAD for end-of-speech detection. Audio is captured at 16 kHz mono 16-bit via `AudioRecord`. Silero VAD processes 512-sample windows (`VAD_WINDOW_SIZE = 512`). Model files live in `app/src/main/assets/parakeet-tdt-ctc-110m/`. (`SpeechRecognizer.kt`)
+- **STT:** Soniox real-time model `stt-rt-v6` over a WebSocket (`SonioxStream.kt`). One WebSocket is opened per listening session to `wss://<regional host>/transcribe-websocket`, authenticated with an `Authorization: Bearer <key>` header built from the `Soniox API key` setting. The host comes from the free-text `Soniox region` setting (default `eu`): blank or `us` maps to `stt-rt.soniox.com`, anything else `X` maps to `stt-rt.X.soniox.com`. The region is accepted only when it is blank or a single hostname label (lowercase letters, digits and hyphens); any other value, or a blank API key, ends the attempt through `onError` before the recorder starts. Every 512-sample window read from `AudioRecord` is streamed as a binary frame (16-bit little-endian PCM, 16 kHz mono) whether or not speech is detected, because Soniox only finalizes quickly on a stream that has already received the audio. Silero VAD (on-device, via sherpa-onnx `Vad`) detects the end of speech; when it does, the app sends `{"type":"finalize"}` and uses the concatenated final tokens received up to the `<fin>` token as the transcript. No `<fin>` within 10 s, a missing API key, a socket failure and a Soniox error response all end listening through `onError`. There is no retry or reconnect. Stopping the recording drops the socket without a graceful close, since the final response is not needed. OkHttp's default read timeout covers the handshake only: OkHttp clears the socket's read timeout once the WebSocket upgrade has succeeded, so a stream stays open while the user is silent. The Silero model lives in `app/src/main/assets/silero-vad/`. (`SpeechRecognizer.kt`, `SonioxStream.kt`)
 - **TTS:** sherpa-onnx v1.12.32 (local `.aar`) running the **Piper VITS** model `en_US-amy-medium.onnx` entirely on-device. Synthesis produces a `FloatArray` which is converted to PCM 16-bit `ShortArray` and streamed via `AudioTrack` (`USAGE_MEDIA` / `CONTENT_TYPE_SPEECH`). A Bluetooth A2DP tail-wait polls `playbackHeadPosition` before calling `stop()` to avoid cutting off buffered audio on wireless headsets. Speed is user-configurable (0.8×–1.8×, default 1.3×). Model files live in `app/src/main/assets/vits-piper-en_US-amy-medium/`. (`PiperTtsManager.kt`)
 - **Tones:** Sine tones generated in code and played through a static `AudioTrack`. The start tone (880 Hz, 200 ms) plays right after the recorder starts, on every entry to Listening, so it marks the moment the microphone is live. The stop tone (660 Hz, 200 ms) plays when Silero VAD closes a speech segment. It runs at the same time as transcription, and the transcript is delivered only after the tone has ended. If the transcript is blank the app keeps listening and plays the start tone again. A falling sweep (880 Hz to 440 Hz, 500 ms) plays on `/stop` hangup. While a Bluetooth headset is in call mode the start and stop tones use `USAGE_VOICE_COMMUNICATION`, otherwise `USAGE_MEDIA`. A mutex keeps tones from overlapping. User-toggleable via `Settings.tonesEnabled`. (`TonePlayer.kt`, `SpeechRecognizer.kt`, `ConversationScreen.kt`)
 - **Bluetooth microphone:** A Bluetooth headset has a playback mode without microphone (A2DP) and a call mode with microphone (SCO or LE Audio). `BluetoothScoManager` requests call mode when Listening starts and withdraws the request when Listening ends, so TTS keeps playback quality. The change is asynchronous and some headsets drop audio that plays during it. For that reason `start()` suspends until the SCO link reports connected (3 s timeout), and only then does the recorder start and the start tone play. (`BluetoothScoManager.kt`)
@@ -40,7 +40,7 @@
 
 ## What "dialog" / "conversation" means in this codebase
 
-There is no Android `Dialog` widget anywhere in this app. The word "dialog" does not appear in the source. The concept the codebase uses instead is a **conversation**: a back-and-forth voice exchange between the user and a remote chat server, mediated by on-device STT and TTS.
+There is no Android `Dialog` widget anywhere in this app. The word "dialog" does not appear in the source. The concept the codebase uses instead is a **conversation**: a back-and-forth voice exchange between the user and a remote chat server, mediated by cloud STT and on-device TTS.
 
 The conversation is modelled as a four-state machine (`ConversationState.kt`):
 
@@ -49,7 +49,7 @@ Idle → Listening → Sending → Speaking → Listening → …
 ```
 
 - **Idle** — nothing is happening; the "Start" button is shown.
-- **Listening** — `AudioRecord` is capturing mic input; Silero VAD watches for speech boundaries; when speech ends, Parakeet TDT-CTC 110M transcribes it.
+- **Listening** — `AudioRecord` is capturing mic input and streaming it to Soniox; Silero VAD watches for speech boundaries; when speech ends, Soniox is asked to finalize and returns the transcript.
 - **Sending** — the transcript has been handed to `ChatClient`, which POSTs it to the configured server URL and awaits a response.
 - **Speaking** — the server's response text is being synthesised and played back by `PiperTtsManager`; when playback finishes the state returns to `Listening` automatically.
 
@@ -114,15 +114,18 @@ app/src/main/java/com/stavros/graham/
   ConversationState.kt            — enum: Idle, Listening, Sending, Speaking
   ChatMessage.kt                  — data class: id, text, isUser, isItalic
   ChatClient.kt                   — OkHttp POST to configurable server; basic-auth parsing; JSON body templating
-  Settings.kt                     — SharedPreferences wrapper: serverUrl, bodyTemplate, ttsSpeed, tonesEnabled
-  SpeechRecognizer.kt             — sherpa-onnx Parakeet TDT-CTC 110M + Silero VAD; AudioRecord loop; asset-to-disk copy
+  Settings.kt                     — SharedPreferences wrapper: serverUrl, bodyTemplate, sonioxApiKey, sonioxRegion, ttsSpeed, tonesEnabled
+  SpeechRecognizer.kt             — Silero VAD end-of-speech detection; AudioRecord loop streamed to Soniox; asset-to-disk copy
+  SonioxStream.kt                 — one Soniox WebSocket per listening session: audio streaming, finalize, failure reporting
   PiperTtsManager.kt              — sherpa-onnx Piper VITS; AudioTrack streaming playback; asset-to-disk copy
   TonePlayer.kt                   — start, stop and hangup tones; picks the audio usage for Bluetooth call mode
   BluetoothScoManager.kt          — requests and withdraws Bluetooth call mode; waits for the SCO link
   ConversationService.kt          — foreground service (FOREGROUND_SERVICE_TYPE_MICROPHONE) to keep mic alive in background
-  SettingsScreen.kt               — settings UI: server URL, body template, TTS speed slider, tones toggle
+  SettingsScreen.kt               — settings UI: server URL, body template, Soniox API key, Soniox region, TTS speed slider, tones toggle
   InfoScreens.kt                  — AboutScreen and ModelStatusScreen (filesystem checks for model files)
   WaveformIndicator.kt            — animated bar waveform driven by RMS level during Listening state
+app/src/main/assets/silero-vad/
+                                   — Silero VAD model (not in git, downloaded by script)
 app/src/main/assets/vits-piper-en_US-amy-medium/
                                   — bundled Piper TTS model + espeak-ng phoneme data (large; not in git, downloaded by script)
 app/libs/sherpa-onnx-1.12.32.aar  — local ONNX runtime AAR (not from Maven; downloaded by download-models.sh)
@@ -146,7 +149,7 @@ download-models.sh                — downloads all model files and the sherpa-o
 ### Don't
 
 - **No broad exception swallowing.** The one `catch (_: Exception)` in `ChatClient` is scoped only to JSON parsing fallback (returns raw body instead of crashing). (`ChatClient.kt:49`)
-- **No platform STT.** STT does not use Android's `SpeechRecognizer` service; all recognition runs on-device via sherpa-onnx. (no `android.speech` import anywhere)
+- **No platform STT.** STT does not use Android's `SpeechRecognizer` service; speech is transcribed by Soniox over a WebSocket and speech boundaries are detected on-device via sherpa-onnx. (no `android.speech` import anywhere)
 - **No dependency injection framework.** Objects are constructed directly; no Hilt, Koin, or Dagger.
 - **No navigation library.** Screen routing is a `var currentDestination: NavigationDestination` state variable in `MainActivity`, switched by a `ModalNavigationDrawer`. (`MainActivity.kt:58,119-131`)
 - **No Android `Dialog` widgets.** There are no `AlertDialog`, `BottomSheetDialog`, or similar modal overlays anywhere in the codebase.
