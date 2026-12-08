@@ -15,12 +15,27 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.Graham">
+        <!--
+          singleTask, not the default standard mode: a second Bluetooth trigger must reach the
+          activity that already owns the recognizer and TTS. A second instance would fight the
+          first one for the microphone, and two AudioRecord readers on one device is undefined.
+        -->
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:launchMode="singleTask">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+            <!--
+              Sent by Bluetooth headsets on their voice button; the system shows an app chooser.
+              ACTION_ASSIST is deliberately not handled: another app (Middle) holds the default
+              assistant role, and Graham is only wanted for the headset chooser.
+            -->
+            <intent-filter>
+                <action android:name="android.intent.action.VOICE_COMMAND" />
+                <category android:name="android.intent.category.DEFAULT" />
             </intent-filter>
         </activity>
         <service

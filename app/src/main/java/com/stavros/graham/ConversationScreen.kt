@@ -88,9 +88,17 @@ private val PauseIcon: ImageVector = ImageVector.Builder(
     }
 }.build()
 
+/**
+ * @param autoStartRequested true when the activity was launched or re-delivered with
+ * ACTION_VOICE_COMMAND and the conversation has not been started for it yet.
+ * @param onAutoStartConsumed called by this screen as soon as the request has been handled,
+ * whether or not a conversation was started, so the trigger fires exactly once.
+ */
 @Composable
 fun ConversationScreen(
     conversationViewModel: ConversationViewModel = viewModel(),
+    autoStartRequested: Boolean = false,
+    onAutoStartConsumed: () -> Unit = {},
 ) {
     val state by conversationViewModel.state.collectAsState()
     val messages by conversationViewModel.messages.collectAsState()
@@ -243,6 +251,29 @@ fun ConversationScreen(
         }
     }
 
+    val startConversation = {
+        val permissions = buildList {
+            add(Manifest.permission.RECORD_AUDIO)
+            // BLUETOOTH_CONNECT is a runtime permission only on API 31+.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                add(Manifest.permission.BLUETOOTH_CONNECT)
+            }
+        }.toTypedArray()
+        permissionLauncher.launch(permissions)
+    }
+
+    // A Bluetooth VOICE_COMMAND launch goes through the same permission request as the Start
+    // button, so the prompt appears if needed and nothing listens without RECORD_AUDIO. The
+    // request is consumed before the state check, because a running conversation must not be
+    // restarted later (e.g. after rotation) from a trigger that was already handled.
+    LaunchedEffect(autoStartRequested) {
+        if (!autoStartRequested) return@LaunchedEffect
+        onAutoStartConsumed()
+        if (state == ConversationState.Idle) {
+            startConversation()
+        }
+    }
+
     val listState = rememberLazyListState()
 
     LaunchedEffect(messages.size) {
@@ -286,16 +317,7 @@ fun ConversationScreen(
         ) {
             if (state == ConversationState.Idle) {
                 Button(
-                    onClick = {
-                        val permissions = buildList {
-                            add(Manifest.permission.RECORD_AUDIO)
-                            // BLUETOOTH_CONNECT is a runtime permission only on API 31+.
-                            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                                add(Manifest.permission.BLUETOOTH_CONNECT)
-                            }
-                        }.toTypedArray()
-                        permissionLauncher.launch(permissions)
-                    },
+                    onClick = startConversation,
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(56.dp),

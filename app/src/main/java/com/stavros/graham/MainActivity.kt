@@ -1,5 +1,6 @@
 package com.stavros.graham
 
+import android.content.Intent
 import android.os.Bundle
 import android.view.WindowManager
 import java.io.File
@@ -51,9 +52,18 @@ enum class NavigationDestination(val label: String) {
 }
 
 class MainActivity : ComponentActivity() {
+    // Lives in the activity rather than a ViewModel so it is dropped on recreation, which is
+    // what makes a single trigger fire once.
+    private val voiceCommandPending = mutableStateOf(false)
+
     @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        // A non-null savedInstanceState means recreation (rotation, process death), not a launch,
+        // so the intent is only honoured on a genuine launch.
+        if (savedInstanceState == null && intent.action == Intent.ACTION_VOICE_COMMAND) {
+            voiceCommandPending.value = true
+        }
         File(cacheDir, "audio_logs").deleteRecursively()
         enableEdgeToEdge()
         val activityWindow = window
@@ -63,6 +73,16 @@ class MainActivity : ComponentActivity() {
                     var currentDestination by remember { mutableStateOf(NavigationDestination.Conversation) }
                     val conversationViewModel: ConversationViewModel = viewModel()
                     val conversationState by conversationViewModel.state.collectAsState()
+                    val voiceCommandRequested by voiceCommandPending
+
+                    // The trigger may arrive while another destination is showing. ConversationScreen
+                    // only exists on the Conversation destination and is what consumes the trigger,
+                    // so route there first.
+                    LaunchedEffect(voiceCommandRequested) {
+                        if (voiceCommandRequested) {
+                            currentDestination = NavigationDestination.Conversation
+                        }
+                    }
 
                     // Keep the screen on only while the app is actively doing something, so the
                     // normal screen timeout applies when the user isn't interacting.
@@ -147,6 +167,8 @@ class MainActivity : ComponentActivity() {
                                 when (currentDestination) {
                                     NavigationDestination.Conversation -> ConversationScreen(
                                         conversationViewModel = conversationViewModel,
+                                        autoStartRequested = voiceCommandRequested,
+                                        onAutoStartConsumed = { voiceCommandPending.value = false },
                                     )
                                     NavigationDestination.Settings -> SettingsScreen(
                                         onSave = {
@@ -162,6 +184,14 @@ class MainActivity : ComponentActivity() {
                     }
                 }
             }
+        }
+    }
+
+    // launchMode=singleTask delivers a later launch here instead of creating a second activity.
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        if (intent.action == Intent.ACTION_VOICE_COMMAND) {
+            voiceCommandPending.value = true
         }
     }
 }
