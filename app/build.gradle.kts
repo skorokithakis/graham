@@ -16,6 +16,16 @@ android {
         versionName = "1.0"
     }
 
+    // The debug keystore is committed so that every machine, including the throwaway build
+    // sandbox, signs with the same key and new APKs install over old ones. The repository is
+    // public, so anyone can sign an APK that Android accepts as an update to Graham. This is
+    // accepted because Graham is only sideloaded for personal use.
+    signingConfigs {
+        getByName("debug") {
+            storeFile = file("debug.keystore")
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false

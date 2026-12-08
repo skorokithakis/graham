@@ -28,5 +28,5 @@ ANDROID_USER_HOME=/tmp/opencode/android-user \
 
 Install missing SDK packages into that SDK with
 `sdkmanager --sdk_root=/tmp/opencode/android-sdk "platforms;android-35" "build-tools;34.0.0"`.
-The debug keystore is then generated in `ANDROID_USER_HOME`. If that directory is lost, the
-next APK has a different signature and must be installed after uninstalling the old one.
+The debug build is signed with the committed `app/debug.keystore`, so every build has the
+same signature and installs over the previous one.
