@@ -5,7 +5,10 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
@@ -35,10 +38,15 @@ fun SettingsScreen(onSave: () -> Unit) {
     var tonesEnabled by remember { mutableStateOf(settings.tonesEnabled) }
     var sonioxApiKey by remember { mutableStateOf(settings.sonioxApiKey) }
     var sonioxRegion by remember { mutableStateOf(settings.sonioxRegion) }
+    var sonioxVoice by remember { mutableStateOf(settings.sonioxVoice) }
 
     Column(
         modifier = Modifier
             .fillMaxSize()
+            .imePadding()
+            // The form is taller than the screen once the keyboard is open, so it scrolls to keep
+            // the Save button reachable.
+            .verticalScroll(rememberScrollState())
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(16.dp),
     ) {
@@ -79,18 +87,26 @@ fun SettingsScreen(onSave: () -> Unit) {
             singleLine = true,
         )
 
+        OutlinedTextField(
+            value = sonioxVoice,
+            onValueChange = { sonioxVoice = it },
+            label = { Text("Soniox voice") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+        )
+
         Text(text = "TTS speed: ${"%.2f".format(ttsSpeed)}x")
         Slider(
             value = ttsSpeed,
             onValueChange = { raw ->
                 // Snap to the nearest 0.05 increment so the displayed value matches
                 // what will actually be stored.
-                val steps = ((raw - 0.8f) / 0.05f).roundToInt()
-                ttsSpeed = 0.8f + steps * 0.05f
+                val steps = ((raw - MINIMUM_TTS_SPEED) / 0.05f).roundToInt()
+                ttsSpeed = MINIMUM_TTS_SPEED + steps * 0.05f
             },
-            valueRange = 0.8f..1.8f,
-            // 19 internal steps = 20 positions of 0.05 across the 0.8–1.8 range.
-            steps = 19,
+            valueRange = MINIMUM_TTS_SPEED..MAXIMUM_TTS_SPEED,
+            // 11 internal steps = 12 positions of 0.05 across the 0.7–1.3 range.
+            steps = 11,
             modifier = Modifier.fillMaxWidth(),
         )
 
@@ -114,6 +130,7 @@ fun SettingsScreen(onSave: () -> Unit) {
                 settings.tonesEnabled = tonesEnabled
                 settings.sonioxApiKey = sonioxApiKey
                 settings.sonioxRegion = sonioxRegion
+                settings.sonioxVoice = sonioxVoice
                 onSave()
             },
             enabled = serverUrl.isNotEmpty() && bodyTemplate.isNotEmpty(),

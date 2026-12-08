@@ -10,27 +10,12 @@ import java.io.InputStream
 // written after a successful copy so that a partial copy from a previous crash is
 // detected and re-done rather than silently used.
 object ModelAssets {
-    // Copies [assetDir] into filesDir and returns the resulting directory. If
-    // [legacyDirName] is given and exists, it is deleted first (used to clean up an
-    // orphaned model directory from a previous release). [tag] keeps the diagnostic
-    // logs attributable to the calling manager; they are the main signal for
+    // Copies [assetDir] into filesDir and returns the resulting directory. [tag] keeps the
+    // diagnostic logs attributable to the calling manager; they are the main signal for
     // first-run copy problems.
-    fun ensureOnDisk(
-        context: Context,
-        assetDir: String,
-        tag: String,
-        legacyDirName: String? = null,
-    ): File {
+    fun ensureOnDisk(context: Context, assetDir: String, tag: String): File {
         val modelDir = File(context.filesDir, assetDir)
         val sentinel = File(modelDir, ".copy_complete")
-
-        if (legacyDirName != null) {
-            val legacyDir = File(context.filesDir, legacyDirName)
-            if (legacyDir.exists()) {
-                Log.d(tag, "Removing legacy model directory ${legacyDir.absolutePath}")
-                legacyDir.deleteRecursively()
-            }
-        }
 
         if (modelDir.exists() && !sentinel.exists()) {
             Log.w(tag, "Model directory exists but sentinel is missing; re-copying")

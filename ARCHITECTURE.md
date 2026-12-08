@@ -19,12 +19,12 @@
 | `androidx.compose.material3:material3` | (BOM-managed) | Material 3 UI |
 | `com.squareup.okhttp3:okhttp` | 4.12.0 | HTTP client for chat server; WebSocket client for Soniox |
 | `com.mikepenz:multiplatform-markdown-renderer-m3` | 0.27.0 | Renders Markdown in bot message bubbles |
-| `sherpa-onnx-1.12.32.aar` | 1.12.32 (local) | On-device TTS and voice activity detection via ONNX runtime (k2-fsa/sherpa-onnx) |
+| `sherpa-onnx-1.12.32.aar` | 1.12.32 (local) | On-device voice activity detection via ONNX runtime (k2-fsa/sherpa-onnx) |
 
 ### Speech / audio
 
-- **STT:** Soniox real-time model `stt-rt-v6` over a WebSocket (`SonioxStream.kt`). One WebSocket is opened per listening session to `wss://<regional host>/transcribe-websocket`, authenticated with an `Authorization: Bearer <key>` header built from the `Soniox API key` setting. The host comes from the free-text `Soniox region` setting (default `eu`): blank or `us` maps to `stt-rt.soniox.com`, anything else `X` maps to `stt-rt.X.soniox.com`. The region is accepted only when it is blank or a single hostname label (lowercase letters, digits and hyphens); any other value, or a blank API key, ends the attempt through `onError` before the recorder starts. Every 512-sample window read from `AudioRecord` is streamed as a binary frame (16-bit little-endian PCM, 16 kHz mono) whether or not speech is detected, because Soniox only finalizes quickly on a stream that has already received the audio. Silero VAD (on-device, via sherpa-onnx `Vad`) detects the end of speech; when it does, the app sends `{"type":"finalize"}` and uses the concatenated final tokens received up to the `<fin>` token as the transcript. No `<fin>` within 10 s, a missing API key, a socket failure and a Soniox error response all end listening through `onError`. There is no retry or reconnect. Stopping the recording drops the socket without a graceful close, since the final response is not needed. OkHttp's default read timeout covers the handshake only: OkHttp clears the socket's read timeout once the WebSocket upgrade has succeeded, so a stream stays open while the user is silent. The Silero model lives in `app/src/main/assets/silero-vad/`. (`SpeechRecognizer.kt`, `SonioxStream.kt`)
-- **TTS:** sherpa-onnx v1.12.32 (local `.aar`) running the **Piper VITS** model `en_US-amy-medium.onnx` entirely on-device. Synthesis produces a `FloatArray` which is converted to PCM 16-bit `ShortArray` and streamed via `AudioTrack` (`USAGE_MEDIA` / `CONTENT_TYPE_SPEECH`). A Bluetooth A2DP tail-wait polls `playbackHeadPosition` before calling `stop()` to avoid cutting off buffered audio on wireless headsets. Speed is user-configurable (0.8×–1.8×, default 1.3×). Model files live in `app/src/main/assets/vits-piper-en_US-amy-medium/`. (`PiperTtsManager.kt`)
+- **STT:** Soniox real-time model `stt-rt-v6` over a WebSocket (`SonioxStream.kt`). One WebSocket is opened per listening session to `wss://<regional host>/transcribe-websocket`, authenticated with an `Authorization: Bearer <key>` header built from the `Soniox API key` setting. The host comes from the free-text `Soniox region` setting (default `eu`): blank or `us` maps to `stt-rt.soniox.com`, anything else `X` maps to `stt-rt.X.soniox.com`. The region is accepted only when it is blank or a single hostname label (lowercase letters, digits and hyphens); any other value, or a blank API key, ends the attempt through `onError` before the recorder starts. The check of the key and region and the region-to-host mapping are shared with speech synthesis (`SonioxCredentials.kt`). Every 512-sample window read from `AudioRecord` is streamed as a binary frame (16-bit little-endian PCM, 16 kHz mono) whether or not speech is detected, because Soniox only finalizes quickly on a stream that has already received the audio. Silero VAD (on-device, via sherpa-onnx `Vad`) detects the end of speech; when it does, the app sends `{"type":"finalize"}` and uses the concatenated final tokens received up to the `<fin>` token as the transcript. No `<fin>` within 10 s, a missing API key, a socket failure and a Soniox error response all end listening through `onError`. There is no retry or reconnect. Stopping the recording drops the socket without a graceful close, since the final response is not needed. OkHttp's default read timeout covers the handshake only: OkHttp clears the socket's read timeout once the WebSocket upgrade has succeeded, so a stream stays open while the user is silent. The Silero model lives in `app/src/main/assets/silero-vad/`. (`SpeechRecognizer.kt`, `SonioxStream.kt`)
+- **TTS:** Soniox real-time model `tts-rt-v2` over a WebSocket (`SonioxTts.kt`), with the same API key and region settings as STT and the host prefix `tts-rt`. One WebSocket is opened per turn to `wss://<regional host>/tts-websocket` as soon as the state becomes Sending, so that the time to connect is spent while the chat server is still thinking; it sends `{"keep_alive": true}` every 25 s while it waits because Soniox closes a connection that has sent nothing for 40 s. When the state becomes Speaking the reply is sent as one stream: a configuration message (`model`, `language` `en`, the `Soniox voice` setting (default `Sebastian`), `audio_format` `pcm_s16le`, `sample_rate` 24000, `speed`, `stream_id`), then the text in messages of at most 5000 characters with `text_end: true` on the last. The audio of the base64 `audio` messages is played through `AudioTrack` (`MODE_STREAM`, `USAGE_MEDIA` / `CONTENT_TYPE_SPEECH`) as it arrives, written to a WAV file in `cacheDir/audio_logs/tts/` that `speak()` returns for replay, and the stream is complete on `terminated`. A `playbackHeadPosition` wait and a delay when routed to Bluetooth keep the track alive until the last sample has been heard. `stop()` drops the connection and ends the playback. A missing or invalid key or region, a connection failure, a Soniox error response, or 10 s without audio while a stream is active end the turn through `onTtsError`. There is no retry, no fallback to on-device synthesis, and a stream is not split when its audio would exceed Soniox's two-minute limit per stream. (`SonioxTts.kt`, `ConversationScreen.kt`)
 - **Tones:** Sine tones generated in code and played through a static `AudioTrack`. The start tone (880 Hz, 200 ms) plays right after the recorder starts, on every entry to Listening, so it marks the moment the microphone is live. The stop tone (660 Hz, 200 ms) plays when Silero VAD closes a speech segment. It runs at the same time as transcription, and the transcript is delivered only after the tone has ended. If the transcript is blank the app keeps listening and plays the start tone again. A falling sweep (880 Hz to 440 Hz, 500 ms) plays on `/stop` hangup. While a Bluetooth headset is in call mode the start and stop tones use `USAGE_VOICE_COMMUNICATION`, otherwise `USAGE_MEDIA`. A mutex keeps tones from overlapping. User-toggleable via `Settings.tonesEnabled`. (`TonePlayer.kt`, `SpeechRecognizer.kt`, `ConversationScreen.kt`)
 - **Bluetooth microphone:** A Bluetooth headset has a playback mode without microphone (A2DP) and a call mode with microphone (SCO or LE Audio). `BluetoothScoManager` requests call mode when Listening starts and withdraws the request when Listening ends, so TTS keeps playback quality. The change is asynchronous and some headsets drop audio that plays during it. For that reason `start()` suspends until the SCO link reports connected (3 s timeout), and only then does the recorder start and the start tone play. (`BluetoothScoManager.kt`)
 - **Audio focus:** `AUDIOFOCUS_GAIN_TRANSIENT` with `USAGE_VOICE_COMMUNICATION` is requested when listening starts and abandoned on idle, pausing other media. (`ConversationScreen.kt`)
@@ -40,7 +40,7 @@
 
 ## What "dialog" / "conversation" means in this codebase
 
-There is no Android `Dialog` widget anywhere in this app. The word "dialog" does not appear in the source. The concept the codebase uses instead is a **conversation**: a back-and-forth voice exchange between the user and a remote chat server, mediated by cloud STT and on-device TTS.
+There is no Android `Dialog` widget anywhere in this app. The word "dialog" does not appear in the source. The concept the codebase uses instead is a **conversation**: a back-and-forth voice exchange between the user and a remote chat server, mediated by cloud STT and cloud TTS.
 
 The conversation is modelled as a four-state machine (`ConversationState.kt`):
 
@@ -51,9 +51,9 @@ Idle → Listening → Sending → Speaking → Listening → …
 - **Idle** — nothing is happening; the "Start" button is shown.
 - **Listening** — `AudioRecord` is capturing mic input and streaming it to Soniox; Silero VAD watches for speech boundaries; when speech ends, Soniox is asked to finalize and returns the transcript.
 - **Sending** — the transcript has been handed to `ChatClient`, which POSTs it to the configured server URL and awaits a response.
-- **Speaking** — the server's response text is being synthesised and played back by `PiperTtsManager`; when playback finishes the state returns to `Listening` automatically.
+- **Speaking** — the server's response text is being synthesised and played back by `SonioxTts`; when playback finishes the state returns to `Listening` automatically.
 
-The `ConversationViewModel` owns the state machine and the message list (`List<ChatMessage>`). `ConversationScreen` observes both via `StateFlow` and drives `SpeechRecognizer` and `PiperTtsManager` in response to state changes via `LaunchedEffect(state)`.
+The `ConversationViewModel` owns the state machine and the message list (`List<ChatMessage>`). `ConversationScreen` observes both via `StateFlow` and drives `SpeechRecognizer` and `SonioxTts` in response to state changes via `LaunchedEffect(state)`.
 
 ---
 
@@ -110,26 +110,25 @@ app/src/main/AndroidManifest.xml  — permissions (RECORD_AUDIO, INTERNET, FOREG
 app/src/main/java/com/stavros/graham/
   MainActivity.kt                 — entry point; Compose host; ModalNavigationDrawer routing across 4 destinations
   ConversationViewModel.kt        — owns the state machine (Idle→Listening→Sending→Speaking) and message list
-  ConversationScreen.kt           — main UI; drives SpeechRecognizer and PiperTtsManager via LaunchedEffect(state)
+  ConversationScreen.kt           — main UI; drives SpeechRecognizer and SonioxTts via LaunchedEffect(state)
   ConversationState.kt            — enum: Idle, Listening, Sending, Speaking
   ChatMessage.kt                  — data class: id, text, isUser, isItalic
   ChatClient.kt                   — OkHttp POST to configurable server; basic-auth parsing; JSON body templating
-  Settings.kt                     — SharedPreferences wrapper: serverUrl, bodyTemplate, sonioxApiKey, sonioxRegion, ttsSpeed, tonesEnabled
+  Settings.kt                     — SharedPreferences wrapper: serverUrl, bodyTemplate, sonioxApiKey, sonioxRegion, sonioxVoice, ttsSpeed (0.7–1.3, clamped when read), tonesEnabled
   SpeechRecognizer.kt             — Silero VAD end-of-speech detection; AudioRecord loop streamed to Soniox; asset-to-disk copy
   SonioxStream.kt                 — one Soniox WebSocket per listening session: audio streaming, finalize, failure reporting
-  PiperTtsManager.kt              — sherpa-onnx Piper VITS; AudioTrack streaming playback; asset-to-disk copy
+  SonioxCredentials.kt            — reads and checks the Soniox key and region settings; regional host of a Soniox service
+  SonioxTts.kt                    — Soniox speech synthesis over a WebSocket; AudioTrack streaming playback
   TonePlayer.kt                   — start, stop and hangup tones; picks the audio usage for Bluetooth call mode
   BluetoothScoManager.kt          — requests and withdraws Bluetooth call mode; waits for the SCO link
   ConversationService.kt          — foreground service (FOREGROUND_SERVICE_TYPE_MICROPHONE) to keep mic alive in background
-  SettingsScreen.kt               — settings UI: server URL, body template, Soniox API key, Soniox region, TTS speed slider, tones toggle
+  SettingsScreen.kt               — settings UI: server URL, body template, Soniox API key, Soniox region, Soniox voice, TTS speed slider, tones toggle
   InfoScreens.kt                  — AboutScreen and ModelStatusScreen (filesystem checks for model files)
   WaveformIndicator.kt            — animated bar waveform driven by RMS level during Listening state
 app/src/main/assets/silero-vad/
                                    — Silero VAD model (not in git, downloaded by script)
-app/src/main/assets/vits-piper-en_US-amy-medium/
-                                  — bundled Piper TTS model + espeak-ng phoneme data (large; not in git, downloaded by script)
 app/libs/sherpa-onnx-1.12.32.aar  — local ONNX runtime AAR (not from Maven; downloaded by download-models.sh)
-download-models.sh                — downloads all model files and the sherpa-onnx AAR before first build
+download-models.sh                — downloads the Silero VAD model and the sherpa-onnx AAR before first build
 ```
 
 ---
@@ -139,12 +138,12 @@ download-models.sh                — downloads all model files and the sherpa-o
 ### Do
 
 - **State machine via `StateFlow`.** All conversation state is a single `MutableStateFlow<ConversationState>` in `ConversationViewModel`; the UI and audio subsystems react to it via `collectAsState()` and `LaunchedEffect(state)`. (`ConversationViewModel.kt`, `ConversationScreen.kt`)
-- **Coroutines for all async work.** TTS synthesis and HTTP calls run on `Dispatchers.Default` / `Dispatchers.IO` via `withContext`; recording runs on a `SupervisorJob`-backed `CoroutineScope(Dispatchers.IO)`. (`PiperTtsManager.kt`, `ChatClient.kt`, `SpeechRecognizer.kt`)
+- **Coroutines for all async work.** HTTP calls and speech playback run on `Dispatchers.IO` via `withContext`; recording runs on a `SupervisorJob`-backed `CoroutineScope(Dispatchers.IO)`. (`ChatClient.kt`, `SonioxTts.kt`)
 - **`CancellationException` re-throw.** Every `catch (exception: Exception)` block that is not specifically scoped to a non-coroutine context explicitly re-throws `CancellationException`. (`ConversationViewModel.kt:46`, `ConversationScreen.kt:104,131`)
-- **Sentinel file for asset copy.** A `.copy_complete` marker prevents silently using a partially-copied model directory after a crash; the directory is deleted and re-copied if the sentinel is absent. (`ModelAssets.kt:ensureOnDisk`, called by both `PiperTtsManager` and `SpeechRecognizer`)
+- **Sentinel file for asset copy.** A `.copy_complete` marker prevents silently using a partially-copied model directory after a crash; the directory is deleted and re-copied if the sentinel is absent. (`ModelAssets.kt:ensureOnDisk`, called by `SpeechRecognizer`)
 - **Basic auth parsed from URL.** `ChatClient.parseBasicAuth()` strips `user:pass@` from the server URL and converts it to an `Authorization: Basic …` header rather than storing credentials separately. (`ChatClient.kt:70-84`)
 - **`SupervisorJob` for the recording scope.** A failed recording coroutine does not cancel the enclosing scope, so a subsequent `startListening()` call can launch a new coroutine. (`SpeechRecognizer.kt:48`)
-- **`currentCoroutineContext().ensureActive()` in the audio write loop.** Playback can be cancelled cooperatively mid-stream without waiting for the full buffer to drain. (`PiperTtsManager.kt:181`)
+- **`currentCoroutineContext().ensureActive()` in the audio write loop.** Playback can be cancelled cooperatively mid-stream without waiting for the full buffer to drain. (`SonioxTts.kt`)
 
 ### Don't
 

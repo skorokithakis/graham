@@ -136,6 +136,9 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
 
     fun stopConversation() {
         _state.value = ConversationState.Idle
+        // A hangup that a reply asked for and that was never spoken is not carried into the next
+        // conversation, where its first reply would end it.
+        pendingStop = false
     }
 
     fun onListeningError() {
@@ -145,6 +148,9 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
 
     fun onTtsError(message: String) {
         if (_state.value != ConversationState.Speaking) return
+        // The reply that asked for the hangup is the one that could not be spoken, so the hangup
+        // it asked for is dropped with it.
+        pendingStop = false
         _messages.value = _messages.value + ChatMessage(
             id = nextMessageId++,
             text = "Error speaking response: $message",

@@ -50,7 +50,7 @@ fun AboutScreen() {
         )
 
         Text(
-            text = "Graham — voice assistant. Speech is transcribed by Soniox and replies are spoken on the device.",
+            text = "Graham — voice assistant. Speech is transcribed and replies are spoken by Soniox.",
             style = MaterialTheme.typography.bodyLarge,
         )
 
@@ -75,7 +75,7 @@ fun AboutScreen() {
         listOf(
             "UI: Jetpack Compose + Material 3",
             "STT: Soniox stt-rt-v6 over a WebSocket + on-device Silero VAD",
-            "TTS: sherpa-onnx Piper VITS (en_US-amy-medium)",
+            "TTS: Soniox tts-rt-v2 over a WebSocket",
             "HTTP: OkHttp 4",
         ).forEach { line ->
             Text(
@@ -105,37 +105,12 @@ fun ModelStatusScreen() {
         }
     }
 
-    val piperStatuses = remember {
-        val directory = File(context.filesDir, "vits-piper-en_US-amy-medium")
-        val fileNames = listOf(
-            "en_US-amy-medium.onnx",
-            "en_US-amy-medium.onnx.json",
-            "tokens.txt",
-        )
-        val fileStatuses = fileNames.map { filename ->
-            val file = File(directory, filename)
-            ModelFileStatus(
-                name = filename,
-                present = file.exists(),
-                sizeBytes = if (file.exists()) file.length() else null,
-            )
-        }
-        // espeak-ng-data is a directory; report its presence but not a size.
-        val espeakDir = File(directory, "espeak-ng-data")
-        fileStatuses + ModelFileStatus(
-            name = "espeak-ng-data/",
-            present = espeakDir.exists() && espeakDir.isDirectory,
-            sizeBytes = null,
-        )
-    }
-
     // Probe sherpa-onnx runtime availability by attempting to resolve key JNI-backed
     // classes. This is the only meaningful runtime check available without actually
     // running inference, since the AAR is a compile-time dependency and its path is
     // not accessible at runtime.
     val sherpaStatuses = remember {
         listOf(
-            "com.k2fsa.sherpa.onnx.OfflineTts",
             "com.k2fsa.sherpa.onnx.Vad",
         ).map { className ->
             val loadable = try {
@@ -168,10 +143,6 @@ fun ModelStatusScreen() {
         )
 
         ModelSection(title = "Silero VAD (filesDir/silero-vad)", statuses = voiceActivityStatuses)
-        ModelSection(
-            title = "Piper (filesDir/vits-piper-en_US-amy-medium)",
-            statuses = piperStatuses,
-        )
         ModelSection(title = "Sherpa runtime", statuses = sherpaStatuses)
     }
 }

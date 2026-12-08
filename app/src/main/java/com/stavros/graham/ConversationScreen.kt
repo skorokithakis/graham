@@ -142,25 +142,25 @@ fun ConversationScreen(
         )
     }
 
-    val ttsManager = remember { PiperTtsManager(context) }
+    val sonioxTts = remember { SonioxTts(context) }
 
     DisposableEffect(Unit) {
         onDispose {
             replayPlayer?.stop()
             replayPlayer?.release()
             replayPlayer = null
+            sonioxTts.stop()
+            sonioxTts.closeConnection()
             speechManager.stopListening()
             scoManager.stop(audioManager)
             scoManager.destroy()
-            ttsManager.stop()
             audioManager.abandonAudioFocusRequest(audioFocusRequest)
             context.stopService(Intent(context, ConversationService::class.java))
             speechManager.destroy()
-            ttsManager.destroy()
         }
     }
 
-    // Initialize both the speech recognizer and TTS once on first composition.
+    // Initialize the speech recognizer once on first composition.
     LaunchedEffect(Unit) {
         try {
             speechManager.initialize()
@@ -168,12 +168,6 @@ fun ConversationScreen(
         } catch (exception: Exception) {
             if (exception is CancellationException) throw exception
             Log.e(TAG, "Speech recognizer initialization failed", exception)
-        }
-        try {
-            ttsManager.initialize()
-        } catch (exception: Exception) {
-            if (exception is CancellationException) throw exception
-            Log.e(TAG, "TTS initialization failed", exception)
         }
     }
 
@@ -190,6 +184,10 @@ fun ConversationScreen(
                 replayPlayer = null
                 playingMessageId = null
                 isPlaybackPaused = false
+                // The turn is over by the time the app listens again, also when it comes from
+                // Sending because the chat request failed, so the connection of that turn is
+                // closed here.
+                sonioxTts.closeConnection()
                 audioManager.requestAudioFocus(audioFocusRequest)
                 context.startForegroundService(Intent(context, ConversationService::class.java))
                 // The order matters for a Bluetooth headset: it switches to call mode when
@@ -212,7 +210,7 @@ fun ConversationScreen(
                 val text = messages.lastOrNull { !it.isUser }?.text
                 if (text != null) {
                     try {
-                        val audioFilePath = ttsManager.speak(stripMarkdown(text))
+                        val audioFilePath = sonioxTts.speak(stripMarkdown(text))
                         if (audioFilePath != null) {
                             conversationViewModel.attachTtsAudioPath(audioFilePath)
                         }
@@ -235,11 +233,17 @@ fun ConversationScreen(
                 isPlaybackPaused = false
                 speechManager.stopListening()
                 scoManager.stop(audioManager)
+                // The connection is opened here, while the chat server is still working on the
+                // reply, so that the time it takes to connect is not added to the time until the
+                // reply is heard. It sends a keepalive while it waits, because Soniox closes a
+                // connection that has sent nothing for 40 seconds.
+                sonioxTts.openConnection()
             }
             ConversationState.Idle -> {
                 speechManager.stopListening()
                 scoManager.stop(audioManager)
-                ttsManager.stop()
+                sonioxTts.stop()
+                sonioxTts.closeConnection()
                 audioManager.abandonAudioFocusRequest(audioFocusRequest)
                 context.stopService(Intent(context, ConversationService::class.java))
             }

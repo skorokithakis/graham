@@ -47,9 +47,8 @@ class SonioxStreamFailed(message: String) : Exception(message)
  *
  * @param apiKey sent in the handshake. The start request also accepts a key, but Soniox marks
  * that field as deprecated.
- * @param region the Soniox region setting as the user typed it. Any value is accepted here,
- * because the keys of one user may live in different regions; checking what the user typed is
- * the owner's job.
+ * @param region the Soniox region, already checked by the owner. Any value is accepted here,
+ * because the keys of one user may live in different regions.
  * @param onFailure called once, on an OkHttp thread, when the stream has failed, with the stream
  * that failed, so that the owner can ignore the failure of a stream it has already retired. A
  * failed stream is not recovered: opening a new one is the owner's decision.
@@ -74,7 +73,7 @@ class SonioxStream(
 
     init {
         val request = Request.Builder()
-            .url("wss://${hostForRegion(region)}/transcribe-websocket")
+            .url("wss://${sonioxHost(region, "stt-rt")}/transcribe-websocket")
             .header("Authorization", "Bearer $apiKey")
             .build()
         webSocket = httpClient.newWebSocket(request, this)
@@ -178,16 +177,5 @@ class SonioxStream(
         // takes the socket's read timeout off once the upgrade has succeeded, so a stream that
         // is silent while the user is not speaking is never cut off.
         private val httpClient = OkHttpClient()
-
-        // The regional host of a Soniox key. The default Soniox endpoint serves the "us" region
-        // and has no region in its name; every other region gets its own subdomain.
-        fun hostForRegion(region: String): String {
-            val normalizedRegion = region.trim().lowercase()
-            return if (normalizedRegion.isEmpty() || normalizedRegion == "us") {
-                "stt-rt.soniox.com"
-            } else {
-                "stt-rt.$normalizedRegion.soniox.com"
-            }
-        }
     }
 }

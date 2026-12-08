@@ -41,7 +41,6 @@ local.properties
 # Model files (downloaded separately, too large for git)
 *.onnx
 app/src/main/assets/whisper-base/
-app/src/main/assets/vits-piper-en_US-amy-medium/
 app/libs/*.aar
 
 # End of https://www.toptal.com/developers/gitignore/api/kotlin

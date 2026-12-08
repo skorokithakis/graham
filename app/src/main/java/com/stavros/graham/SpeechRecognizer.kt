@@ -27,9 +27,6 @@ import java.time.format.DateTimeFormatter
 private const val TAG = "SpeechRecognizer"
 private const val VAD_ASSET_DIR = "silero-vad"
 private const val VAD_MODEL_FILE = "silero_vad.onnx"
-// The directory older releases kept the voice activity model in, next to the speech model that
-// is no longer used.
-private const val LEGACY_PARAKEET_DIR = "parakeet-tdt-ctc-110m"
 private const val SAMPLE_RATE = 16000
 
 // Silero VAD expects exactly 512 samples per window at 16kHz.
@@ -39,14 +36,13 @@ private const val VAD_WINDOW_SIZE = 512
 private const val RECORD_BUFFER_SECONDS = 2
 private const val BYTES_PER_SAMPLE = 2
 
-// What a Soniox region may look like: one hostname label, within the 63 characters a label may
-// have. Anything else could change the host the stream is sent to, or make the URL invalid.
-private val SONIOX_REGION_PATTERN = Regex("^[a-z0-9-]{1,63}$")
-
-// The range of printable ASCII characters, without the space. The key is sent as an HTTP header,
-// where a control character or anything outside ASCII makes the request invalid.
-private const val PRINTABLE_ASCII_FIRST = 0x21
-private const val PRINTABLE_ASCII_LAST = 0x7E
+// The directories earlier releases copied the speech models into. Nothing reads them any more,
+// so they are deleted at startup to give their space back.
+private val REMOVED_MODEL_DIRECTORIES = listOf(
+    "parakeet-tdt-ctc-110m",
+    "vits-piper-en_US-amy-medium",
+    "vits-piper-en_US-amy-low",
+)
 
 /**
  * @param onResult called on the main thread with the text of a transcribed speech segment.
@@ -87,11 +83,13 @@ class SpeechRecognizer(
         context = context,
         assetDir = VAD_ASSET_DIR,
         tag = TAG,
-        legacyDirName = LEGACY_PARAKEET_DIR,
     )
 
     suspend fun initialize(): Unit = withContext(Dispatchers.IO) {
         Log.d(TAG, "Initializing SpeechRecognizer")
+        REMOVED_MODEL_DIRECTORIES.forEach { directoryName ->
+            File(context.filesDir, directoryName).deleteRecursively()
+        }
         val modelDir = ensureModelsOnDisk()
 
         val sileroConfig = SileroVadModelConfig()
@@ -130,21 +128,7 @@ class SpeechRecognizer(
         }
 
         // Read on every start, so that settings entered while the app runs take effect.
-        val apiKey = settings.sonioxApiKey.trim()
-        if (apiKey.isEmpty()) {
-            onError("Soniox API key is not set")
-            return false
-        }
-        // The key is never written to a log or an error message, so it is only described here.
-        if (apiKey.any { character -> character.code !in PRINTABLE_ASCII_FIRST..PRINTABLE_ASCII_LAST }) {
-            onError("Invalid Soniox API key")
-            return false
-        }
-        val region = settings.sonioxRegion.trim().lowercase()
-        if (region.isNotEmpty() && !SONIOX_REGION_PATTERN.matches(region)) {
-            onError("Invalid Soniox region")
-            return false
-        }
+        val credentials = settings.readSonioxCredentials { message -> onError(message) } ?: return false
 
         val minBufferSize = AudioRecord.getMinBufferSize(
             SAMPLE_RATE,
@@ -189,8 +173,8 @@ class SpeechRecognizer(
         }
 
         val stream = SonioxStream(
-            apiKey = apiKey,
-            region = region,
+            apiKey = credentials.apiKey,
+            region = credentials.region,
             onFailure = ::onSonioxStreamFailure,
         )
 
