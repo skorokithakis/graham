@@ -5,19 +5,13 @@ import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
-
-// The thinking tone ticks every two seconds while the chat request runs. The first tick waits a
-// whole interval rather than playing at once, so a reply that arrives quickly plays none, and so
-// a tick never lands in the moment a Bluetooth headset takes to switch from call mode back to
-// playback mode, which drops sounds on some headsets.
-private const val THINKING_TONE_INTERVAL_MILLISECONDS = 2000L
 
 class ConversationViewModel(application: Application) : AndroidViewModel(application) {
     private val _state = MutableStateFlow(ConversationState.Idle)
@@ -88,28 +82,24 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         )
         _state.value = ConversationState.Sending
         chatRequestJob = viewModelScope.launch {
-            // The ticker is a child of the request, so it ends with it, but it is cancelled
-            // explicitly before either continuation: on the failure path the request coroutine
-            // stays alive through the error bubble and tone, and a tick queued behind that tone
-            // would play when Listening requests call mode.
-            val thinkingToneJob = launch {
-                while (true) {
-                    delay(THINKING_TONE_INTERVAL_MILLISECONDS)
-                    if (tonesEnabled) TonePlayer.playThinkingTone()
-                }
-            }
+            // The waiting tone is a child of the request, so Stop and an end with an error cancel
+            // it too. It is also cancelled and joined before the reply is handed on and before a
+            // chat failure is reported: the join waits for the loop's ramp-down and for its track
+            // to be released, so the reply, the error tone or the next start tone cannot sound
+            // over it or start while it still holds the tone mutex.
+            val waitingToneJob = if (tonesEnabled) launch { TonePlayer.playWaitingTone() } else null
             try {
                 val response = chatClient.sendMessage(trimmedText)
-                thinkingToneJob.cancel()
+                waitingToneJob?.cancelAndJoin()
                 onBotResponse(response)
             } catch (exception: Exception) {
                 // ChatClient.sendMessage wraps a blocking call in withContext(Dispatchers.IO),
                 // which checks cancellation only when the call returns normally. A call that fails
                 // after this turn was abandoned therefore arrives here as an ordinary exception;
                 // without this check the abandoned request would add a bubble and could move a
-                // later turn out of Sending. A cancellation here also cancels the ticker child.
+                // later turn out of Sending. A cancellation here also cancels the tone child.
                 currentCoroutineContext().ensureActive()
-                thinkingToneJob.cancel()
+                waitingToneJob?.cancelAndJoin()
                 if (exception is CancellationException) throw exception
                 addErrorMessage("Error: ${exception.message ?: "Network error"}")
                 // The tone has to be over before Listening requests Bluetooth call mode, since a

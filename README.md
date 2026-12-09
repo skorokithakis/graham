@@ -27,7 +27,7 @@ talking runs on-device. Speech recognition and speech synthesis are done by
   done, and ends the conversation when a phone call comes in or the headset
   disconnects.
 - **Actually pleasant to use**: live waveform feedback, adjustable TTS speed,
-  optional tones that mark each turn and tick while the server works,
+  optional tones that mark each turn and pulse while the server works,
   Markdown-rendered replies, and built-in model status screens make it feel
   polished instead of experimental.
 

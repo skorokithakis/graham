@@ -6,8 +6,12 @@ import android.media.AudioTrack
 import android.os.SystemClock
 import android.util.Log
 import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.sin
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -26,9 +30,21 @@ private const val PLAYBACK_DEADLINE_MARGIN_MS = 1000L
 private const val TONE_AMPLITUDE = 0.25
 private const val TONE_FADE_MS = 15
 
-// The thinking tone is quieter than the turn tones: it is only a hint that the server is still
-// working, and it can play often, so it should not carry as far as a tone that marks a turn.
-private const val THINKING_TONE_AMPLITUDE = 0.15
+// The waiting tone the user chose from a sample: a 440 Hz sine whose amplitude swells between 2.4%
+// and 12% of full scale with a period of 600 ms. At 44100 Hz that period is exactly 26460 samples
+// and exactly 264 cycles of 440 Hz, so both the sine and its swell return to their starting values
+// at the end of the buffer and the period repeats without a seam.
+private const val WAITING_TONE_FREQUENCY_HZ = 440.0
+private const val WAITING_TONE_PERIOD_MILLISECONDS = 600
+private const val WAITING_TONE_AMPLITUDE = 0.12
+private const val WAITING_TONE_ENVELOPE_BASE = 0.6
+private const val WAITING_TONE_ENVELOPE_SWING = 0.4
+
+// The loop can be cut at any point of its swell, and stopping a sine at a non-zero amplitude is a
+// step in the waveform that is heard as a click. The gain is therefore stepped down to zero over
+// this long before the track is stopped. It is also how long stopping the tone delays the reply.
+private const val WAITING_TONE_RELEASE_MILLISECONDS = 40L
+private const val WAITING_TONE_RELEASE_STEPS = 20
 
 private val MEDIA_ATTRIBUTES = AudioAttributes.Builder()
     .setUsage(AudioAttributes.USAGE_MEDIA)
@@ -80,6 +96,19 @@ private fun generateSweep(startFrequencyHz: Double, endFrequencyHz: Double, dura
 
 private fun generateSilence(durationMs: Int): ShortArray = ShortArray(SAMPLE_RATE * durationMs / 1000)
 
+// The swell is part of the loop, so the buffer gets no fade in or out at its edges: a fade would
+// dip the amplitude at every seam instead of letting the period repeat.
+private fun generateWaitingTone(): ShortArray {
+    val sampleCount = SAMPLE_RATE * WAITING_TONE_PERIOD_MILLISECONDS / 1000
+    val samples = ShortArray(sampleCount)
+    for (index in 0 until sampleCount) {
+        val sine = sin(2.0 * PI * WAITING_TONE_FREQUENCY_HZ * index / SAMPLE_RATE)
+        val swell = WAITING_TONE_ENVELOPE_BASE - WAITING_TONE_ENVELOPE_SWING * cos(2.0 * PI * index / sampleCount)
+        samples[index] = (sine * swell * WAITING_TONE_AMPLITUDE * Short.MAX_VALUE).toInt().toShort()
+    }
+    return samples
+}
+
 private fun playAndRelease(samples: ShortArray, attributes: AudioAttributes) {
     // The playback head can stop advancing when the audio route changes under the track. The
     // wait below holds the shared tone lock and the transcript waits on it, so it must give up
@@ -112,6 +141,58 @@ private fun playAndRelease(samples: ShortArray, attributes: AudioAttributes) {
         }
         track.stop()
     } finally {
+        track.release()
+    }
+}
+
+// Plays the period buffer as a seamless loop until the calling coroutine is cancelled. The caller
+// holds the tone mutex across this function, so the mutex is released only after the track has
+// been released.
+private suspend fun playLoopingAndRelease(samples: ShortArray) {
+    val track = AudioTrack.Builder()
+        .setAudioAttributes(MEDIA_ATTRIBUTES)
+        .setAudioFormat(
+            AudioFormat.Builder()
+                .setSampleRate(SAMPLE_RATE)
+                .setEncoding(AudioFormat.ENCODING_PCM_16BIT)
+                .setChannelMask(AudioFormat.CHANNEL_OUT_MONO)
+                .build(),
+        )
+        .setBufferSizeInBytes(samples.size * 2)
+        .setTransferMode(AudioTrack.MODE_STATIC)
+        .build()
+    try {
+        val written = track.write(samples, 0, samples.size)
+        check(written == samples.size) {
+            "AudioTrack.write returned $written for a buffer of ${samples.size} samples"
+        }
+        // The loop points may only be set while the track is stopped or paused, which it is until
+        // play() is called. The whole buffer is the loop, so the period repeats without a gap.
+        val loopPointsResult = track.setLoopPoints(0, samples.size, -1)
+        check(loopPointsResult == AudioTrack.SUCCESS) {
+            "AudioTrack.setLoopPoints returned $loopPointsResult"
+        }
+        track.play()
+        Log.d(TAG, "Waiting tone started at ${SystemClock.elapsedRealtime()}ms")
+        try {
+            // The track repeats the buffer itself; this only waits for the cancellation that ends
+            // the request. It is also the suspension that delivers that cancellation to the fade.
+            awaitCancellation()
+        } finally {
+            // The tone can be stopped at any point of its swell, and a step in the waveform is
+            // heard as a click, so the gain is stepped down to zero first. Thread.sleep rather
+            // than a coroutine delay: this runs in a cancelled coroutine, where a suspension point
+            // would throw at once and skip the wait.
+            for (step in 1..WAITING_TONE_RELEASE_STEPS) {
+                track.setVolume(1.0f - step.toFloat() / WAITING_TONE_RELEASE_STEPS)
+                Thread.sleep(WAITING_TONE_RELEASE_MILLISECONDS / WAITING_TONE_RELEASE_STEPS)
+            }
+            track.stop()
+            Log.d(TAG, "Waiting tone stopped at ${SystemClock.elapsedRealtime()}ms")
+        }
+    } finally {
+        // Releasing always runs, also when write, setLoopPoints or play failed before the tone
+        // started. Stopping a track that never played would throw and skip the release.
         track.release()
     }
 }
@@ -154,10 +235,20 @@ object TonePlayer {
         play(samples, "Error tone", callModeActive)
     }
 
-    // Quiet tick that says the chat server is still working on the request. It always plays as
-    // media: it sounds while Listening has already ended and the headset is back in media mode.
-    suspend fun playThinkingTone() {
-        play(generateSine(frequencyHz = 520.0, durationMs = 80, amplitude = THINKING_TONE_AMPLITUDE), "Thinking tone", false)
+    // The soft pulse that says the app is waiting for the chat server. It starts with the request
+    // and runs until the caller cancels it, so its end is unmistakable. It always plays as media,
+    // though it starts a moment before the screen withdraws Bluetooth call mode.
+    suspend fun playWaitingTone() {
+        withContext(Dispatchers.IO) {
+            val samples = generateWaitingTone()
+            toneMutex.withLock {
+                // An uncontended withLock does not check for cancellation, so without this a Stop
+                // that lands while the buffer is generated would still start the tone and then
+                // fade it straight out.
+                currentCoroutineContext().ensureActive()
+                playLoopingAndRelease(samples)
+            }
+        }
     }
 
     // While a Bluetooth headset is in call mode, only the communication usage follows the call
