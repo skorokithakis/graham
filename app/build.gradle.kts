@@ -14,6 +14,14 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0"
+
+        // Only arm64 is packaged because the sherpa-onnx native libraries (used for Silero
+        // VAD) ship a copy per CPU type, and the other three added about 89 MB. The app is
+        // only sideloaded onto a modern arm64 phone, so x86 emulators and 32-bit phones are
+        // deliberately unsupported.
+        ndk {
+            abiFilters += "arm64-v8a"
+        }
     }
 
     // The debug keystore is committed so that every machine, including the throwaway build
