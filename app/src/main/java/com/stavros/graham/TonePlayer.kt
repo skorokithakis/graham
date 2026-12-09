@@ -30,13 +30,15 @@ private const val PLAYBACK_DEADLINE_MARGIN_MS = 1000L
 private const val TONE_AMPLITUDE = 0.25
 private const val TONE_FADE_MS = 15
 
-// The waiting tone the user chose from a sample: a 440 Hz sine whose amplitude swells between 2.4%
-// and 12% of full scale with a period of 600 ms. At 44100 Hz that period is exactly 26460 samples
-// and exactly 264 cycles of 440 Hz, so both the sine and its swell return to their starting values
-// at the end of the buffer and the period repeats without a seam.
+// The waiting tone the user chose from a sample: a 440 Hz sine whose amplitude swells between
+// about 1.9% and 9.6% of full scale with a period of 600 ms. At 44100 Hz that period is exactly
+// 26460 samples and exactly 264 cycles of 440 Hz, so both the sine and its swell return to their
+// starting values at the end of the buffer and the period repeats without a seam. The sample
+// peaked at 12% of full scale; the user found that slightly too loud on his phone and asked for
+// 80% of it.
 private const val WAITING_TONE_FREQUENCY_HZ = 440.0
 private const val WAITING_TONE_PERIOD_MILLISECONDS = 600
-private const val WAITING_TONE_AMPLITUDE = 0.12
+private const val WAITING_TONE_AMPLITUDE = 0.096
 private const val WAITING_TONE_ENVELOPE_BASE = 0.6
 private const val WAITING_TONE_ENVELOPE_SWING = 0.4
 
