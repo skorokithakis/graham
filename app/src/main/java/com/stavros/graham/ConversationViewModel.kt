@@ -4,10 +4,20 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+
+// The thinking tone ticks every two seconds while the chat request runs. The first tick waits a
+// whole interval rather than playing at once, so a reply that arrives quickly plays none, and so
+// a tick never lands in the moment a Bluetooth headset takes to switch from call mode back to
+// playback mode, which drops sounds on some headsets.
+private const val THINKING_TONE_INTERVAL_MILLISECONDS = 2000L
 
 class ConversationViewModel(application: Application) : AndroidViewModel(application) {
     private val _state = MutableStateFlow(ConversationState.Idle)
@@ -18,9 +28,39 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
 
     private var nextMessageId = 0
     private var pendingStop = false
+    // The ending that is in progress, if any. Stop cancels it, and a cancelled job is inactive
+    // from the moment cancel() is called, so the guard below releases at once even while the old
+    // error tone still plays. That keeps a failure in a new conversation from being dropped behind
+    // the old ending, and the cancelled coroutine has nothing to clean up when it unwinds.
+    private var endingWithErrorJob: Job? = null
+
+    // True while an end with an error is in progress. Later failures arriving meanwhile are
+    // dropped, since the conversation is already ending; the chat failure is a separate path and
+    // keeps its own message and tone.
+    private val isEndingWithError: Boolean
+        get() = endingWithErrorJob?.isActive == true
+
+    // The chat request of the turn in progress. A turn can end while the request is still running
+    // (Stop, a listening error, a speech error), and the reply of that abandoned request would
+    // otherwise arrive in the next turn, where the Sending check would let it be spoken, so the
+    // job is cancelled as soon as the turn is over.
+    private var chatRequestJob: Job? = null
     private val settings = Settings(application)
     private var chatClient = buildChatClient()
     private var tonesEnabled = settings.tonesEnabled
+
+    /**
+     * Stops the audio the screen owns before the error tone, and returns whether a Bluetooth
+     * headset is in call mode at that moment.
+     *
+     * The recorder and the reply playback belong to the screen, and both have to stop before the
+     * tone: without the recorder stopped the VAD can ask for a stop tone during it, and a reply
+     * would play over it. Only the screen can stop them, so it registers that step here and the
+     * one function that ends a conversation with an error works from any caller. The call mode
+     * flag has to be read before the state change withdraws call mode, which is why the same
+     * step reports it.
+     */
+    var stopAudioForError: (() -> Boolean)? = null
 
     private fun buildChatClient(): ChatClient =
         ChatClient(serverUrl = settings.serverUrl, bodyTemplate = settings.bodyTemplate)
@@ -47,17 +87,35 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             audioFilePath = audioFilePath,
         )
         _state.value = ConversationState.Sending
-        viewModelScope.launch {
+        chatRequestJob = viewModelScope.launch {
+            // The ticker is a child of the request, so it ends with it, but it is cancelled
+            // explicitly before either continuation: on the failure path the request coroutine
+            // stays alive through the error bubble and tone, and a tick queued behind that tone
+            // would play when Listening requests call mode.
+            val thinkingToneJob = launch {
+                while (true) {
+                    delay(THINKING_TONE_INTERVAL_MILLISECONDS)
+                    if (tonesEnabled) TonePlayer.playThinkingTone()
+                }
+            }
             try {
                 val response = chatClient.sendMessage(trimmedText)
+                thinkingToneJob.cancel()
                 onBotResponse(response)
             } catch (exception: Exception) {
+                // ChatClient.sendMessage wraps a blocking call in withContext(Dispatchers.IO),
+                // which checks cancellation only when the call returns normally. A call that fails
+                // after this turn was abandoned therefore arrives here as an ordinary exception;
+                // without this check the abandoned request would add a bubble and could move a
+                // later turn out of Sending. A cancellation here also cancels the ticker child.
+                currentCoroutineContext().ensureActive()
+                thinkingToneJob.cancel()
                 if (exception is CancellationException) throw exception
-                _messages.value = _messages.value + ChatMessage(
-                    id = nextMessageId++,
-                    text = "Error: ${exception.message ?: "Network error"}",
-                    isUser = false,
-                )
+                addErrorMessage("Error: ${exception.message ?: "Network error"}")
+                // The tone has to be over before Listening requests Bluetooth call mode, since a
+                // headset can drop a sound that is playing while it switches. The state is checked
+                // again because the user may have stopped the conversation meanwhile.
+                playErrorTone(callModeActive = false)
                 if (_state.value == ConversationState.Sending) {
                     _state.value = ConversationState.Listening
                 }
@@ -97,6 +155,9 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
 
     fun onSpeakingDone() {
         if (_state.value != ConversationState.Speaking) return
+        // The error tone is playing and the turn is ending, so a reply whose playback the tone
+        // cut short must not take the conversation back to Listening underneath it.
+        if (isEndingWithError) return
         if (pendingStop) {
             pendingStop = false
             performHangup()
@@ -119,6 +180,10 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         if (tonesEnabled) TonePlayer.playStopTone(callModeActive)
     }
 
+    suspend fun playErrorTone(callModeActive: Boolean) {
+        if (tonesEnabled) TonePlayer.playErrorTone(callModeActive)
+    }
+
     private fun performHangup() {
         _messages.value = _messages.value + ChatMessage(
             id = nextMessageId++,
@@ -127,6 +192,15 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             isItalic = true,
         )
         if (tonesEnabled) viewModelScope.launch { TonePlayer.playHangupTone() }
+        enterIdle()
+    }
+
+    // Every end of a turn goes through here, so the request of that turn is cancelled in one place
+    // and a late reply or failure cannot be mistaken for the answer of the turn that follows. The
+    // caller can be the request's own coroutine, when the reply asks for a hangup; cancelling a job
+    // does not throw, so that path still reaches the state change below.
+    private fun enterIdle() {
+        chatRequestJob?.cancel()
         _state.value = ConversationState.Idle
     }
 
@@ -135,28 +209,47 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun stopConversation() {
-        _state.value = ConversationState.Idle
+        // A Stop while the error tone still plays has to end that ending too. Cancelling it makes
+        // isEndingWithError false at once, so a failure in the next conversation is not dropped
+        // while the old tone finishes, and its playErrorTone throws on return, so it cannot enter
+        // Idle after a later Start. Entering Idle here leaves the conversation clean either way.
+        endingWithErrorJob?.cancel()
+        enterIdle()
         // A hangup that a reply asked for and that was never spoken is not carried into the next
         // conversation, where its first reply would end it.
         pendingStop = false
     }
 
-    fun onListeningError() {
-        if (_state.value != ConversationState.Listening) return
-        _state.value = ConversationState.Idle
+    /**
+     * Ends the conversation from any state with [message] as a bot message and the error tone.
+     *
+     * The state is left as it is until the tone has finished. That is what lets the screen stop
+     * the recorder or the reply first, and what keeps a Bluetooth headset in call mode while the
+     * tone plays; the state change then withdraws call mode and releases the audio focus. Meant
+     * to be called on the main thread, like every other state change.
+     */
+    fun endWithError(message: String) {
+        if (_state.value == ConversationState.Idle) return
+        if (isEndingWithError) return
+        // The chat request is dropped before the tone, so that a reply cannot arrive and take the
+        // turn on to Speaking while the tone is playing.
+        chatRequestJob?.cancel()
+        endingWithErrorJob = viewModelScope.launch {
+            val callModeActive = stopAudioForError?.invoke() ?: false
+            addErrorMessage(message)
+            playErrorTone(callModeActive)
+            // A hangup the reply asked for is moot when the reply is being abandoned.
+            pendingStop = false
+            enterIdle()
+        }
     }
 
-    fun onTtsError(message: String) {
-        if (_state.value != ConversationState.Speaking) return
-        // The reply that asked for the hangup is the one that could not be spoken, so the hangup
-        // it asked for is dropped with it.
-        pendingStop = false
+    private fun addErrorMessage(message: String) {
         _messages.value = _messages.value + ChatMessage(
             id = nextMessageId++,
-            text = "Error speaking response: $message",
+            text = message,
             isUser = false,
         )
-        _state.value = ConversationState.Idle
     }
 
     override fun onCleared() {

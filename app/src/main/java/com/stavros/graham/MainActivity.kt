@@ -64,7 +64,12 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null && intent.action == Intent.ACTION_VOICE_COMMAND) {
             voiceCommandPending.value = true
         }
-        File(cacheDir, "audio_logs").deleteRecursively()
+        // The logs hold the audio of the replies the messages keep for replay, and the view model
+        // survives a recreation with those messages, so deleting them then would break every
+        // replay button. Only a start without saved state begins a conversation from nothing.
+        if (savedInstanceState == null) {
+            File(cacheDir, "audio_logs").deleteRecursively()
+        }
         enableEdgeToEdge()
         val activityWindow = window
         setContent {

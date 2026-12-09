@@ -23,11 +23,13 @@ talking runs on-device. Speech recognition and speech synthesis are done by
   endpoint, shape the request body with a template, and even use URL-embedded
   basic auth when needed.
 - **Made for real use, not just demos**: it can keep a conversation alive while
-  you switch apps, pauses other media while talking, and resumes playback when
-  you are done.
+  you switch apps, pauses other media while talking and resumes it when you are
+  done, and ends the conversation when a phone call comes in or the headset
+  disconnects.
 - **Actually pleasant to use**: live waveform feedback, adjustable TTS speed,
-  optional tones, Markdown-rendered replies, and built-in model status screens
-  make it feel polished instead of experimental.
+  optional tones that mark each turn and tick while the server works,
+  Markdown-rendered replies, and built-in model status screens make it feel
+  polished instead of experimental.
 
 ## How it works
 
@@ -48,8 +50,13 @@ rendered with Markdown in the conversation view, then spoken back as natural
 speech.
 
 The app pauses other media when a conversation starts and resumes it when you
-stop. A foreground service keeps the microphone active if you switch to another
-app mid-conversation.
+stop. If another app takes the audio, or the audio is already in use when you
+start, the conversation ends with a message and an error tone. A headset that
+disconnects mid-conversation also ends it and stops the reply, so the reply
+does not continue on the phone's loudspeaker. A failure of the speech services
+or of your server is shown as a message and marked with the same error tone. A
+foreground service keeps the microphone active if you switch to another app
+mid-conversation.
 
 ## Setup
 

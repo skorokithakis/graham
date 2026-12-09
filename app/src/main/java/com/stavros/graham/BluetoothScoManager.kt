@@ -49,14 +49,11 @@ class BluetoothScoManager(private val context: Context) {
     // main thread by the receiver.
     private var scoAudioState: Int? = null
 
-    // Cached after the first successful findBluetoothDevice() call. The BLE link persists
-    // across start/stop cycles within a conversation, so re-using the same AudioDeviceInfo
-    // avoids re-enumerating devices on every Listening entry.
-    private var cachedDevice: AudioDeviceInfo? = null
-
-    // The input-side AudioDeviceInfo corresponding to cachedDevice, for use as
-    // AudioRecord.setPreferredDevice(). Exposed so ConversationScreen can assign it to
-    // SpeechRecognizer.preferredInputDevice before startListening().
+    // The input-side AudioDeviceInfo matching the communication device found by the last
+    // findBluetoothDevice() call, for use as AudioRecord.setPreferredDevice(). Exposed so
+    // ConversationScreen can assign it to SpeechRecognizer.preferredInputDevice before
+    // startListening(). Cleared when no Bluetooth communication device is found, so a headset
+    // that disconnected mid-conversation cannot leave the recorder on a stale device.
     var preferredInputDevice: AudioDeviceInfo? = null
         private set
 
@@ -81,10 +78,8 @@ class BluetoothScoManager(private val context: Context) {
     }
 
     // Sets the communication device so AudioRecord routes through the BT mic. Idempotent
-    // while already active. The device is cached after the first lookup so that subsequent
-    // start() calls (after stop() withdrew the request) skip enumeration and call
-    // setCommunicationDevice directly — measuring whether the re-set is fast when the BLE
-    // link is already established.
+    // while already active. The device is looked up on every start() because a headset can be
+    // connected or disconnected between turns, and a cached device would then be stale.
     //
     // Returns once the headset is in call mode, or once the timeout has passed. Callers play
     // sounds only after it returns, because a sound that starts while the headset is switching
@@ -101,15 +96,15 @@ class BluetoothScoManager(private val context: Context) {
         }
         val requestedAt = SystemClock.elapsedRealtime()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            if (cachedDevice == null) {
-                // Quick pre-check before the full enumeration: if no BT communication device
-                // is available at all, skip the logging-heavy findBluetoothDevice() call.
-                val hasBluetoothComm = audioManager.availableCommunicationDevices
-                    .any { it.type in BLUETOOTH_COMM_TYPES }
-                if (!hasBluetoothComm) return
-                cachedDevice = findBluetoothDevice(audioManager)
+            // Quick pre-check before the full enumeration: if no BT communication device
+            // is available at all, skip the logging-heavy findBluetoothDevice() call.
+            val hasBluetoothComm = audioManager.availableCommunicationDevices
+                .any { it.type in BLUETOOTH_COMM_TYPES }
+            if (!hasBluetoothComm) {
+                preferredInputDevice = null
+                return
             }
-            val device = cachedDevice ?: run {
+            val device = findBluetoothDevice(audioManager) ?: run {
                 Log.d(TAG, "No BT communication device found; using default mic")
                 return
             }
@@ -118,9 +113,8 @@ class BluetoothScoManager(private val context: Context) {
             var accepted = audioManager.setCommunicationDevice(acceptedDevice)
             Log.d(TAG, "setCommunicationDevice(${acceptedDevice.productName}, type=${acceptedDevice.type}) -> $accepted (${SystemClock.elapsedRealtime() - requestedAt}ms)")
             if (!accepted) {
-                Log.d(TAG, "setCommunicationDevice failed; invalidating cache and retrying")
-                cachedDevice = findBluetoothDevice(audioManager)
-                val retryDevice = cachedDevice ?: return
+                Log.d(TAG, "setCommunicationDevice failed; retrying with a fresh lookup")
+                val retryDevice = findBluetoothDevice(audioManager) ?: return
                 accepted = audioManager.setCommunicationDevice(retryDevice)
                 Log.d(TAG, "setCommunicationDevice retry(${retryDevice.productName}, type=${retryDevice.type}) -> $accepted")
                 if (!accepted) return
@@ -135,6 +129,7 @@ class BluetoothScoManager(private val context: Context) {
                 .any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
             if (!hasScoHeadset) {
                 Log.d(TAG, "No Bluetooth SCO device connected; using default mic")
+                preferredInputDevice = null
                 return
             }
             Log.d(TAG, "Call mode requested at ${requestedAt}ms: legacy Bluetooth SCO")
@@ -178,6 +173,10 @@ class BluetoothScoManager(private val context: Context) {
     }
 
     fun stop(audioManager: AudioManager) {
+        // Cleared even when no request is outstanding: the headset removal handler stops the audio
+        // first and then ends the conversation with an error, and the tone it plays has to be media
+        // rather than communication usage, which would now go to the phone earpiece.
+        isCallModeConfirmed = false
         if (!isRequestOutstanding) {
             Log.d(TAG, "Not active; skipping stop")
             return
@@ -196,13 +195,13 @@ class BluetoothScoManager(private val context: Context) {
         // the system broadcasts the disconnect, and that stale connected state would end the next
         // wait at once. Clearing it makes the next start() wait for a fresh connected broadcast.
         scoAudioState = null
-        isCallModeConfirmed = false
-        // cachedDevice is intentionally kept so the next start() can skip enumeration.
         isRequestOutstanding = false
     }
 
-    // Enumerates available communication devices, picks the first non-builtin one, and
-    // caches the matching input device for AudioRecord.setPreferredDevice().
+    // Enumerates available communication devices, picks the first non-builtin one, and keeps the
+    // matching input device for AudioRecord.setPreferredDevice(). The lookup runs on every
+    // start(), because a headset that went away between turns must not leave its input device
+    // behind for the recorder.
     private fun findBluetoothDevice(audioManager: AudioManager): AudioDeviceInfo? {
         val inputDevices = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
         Log.d(TAG, "Input devices (${inputDevices.size} total):")
@@ -216,7 +215,11 @@ class BluetoothScoManager(private val context: Context) {
             Log.d(TAG, "  id=${device.id}, type=${device.type}, name=${device.productName}, isSink=${device.isSink}")
         }
 
-        val chosen = commDevices.firstOrNull { it.type in BLUETOOTH_COMM_TYPES } ?: return null
+        val chosen = commDevices.firstOrNull { it.type in BLUETOOTH_COMM_TYPES }
+        if (chosen == null) {
+            preferredInputDevice = null
+            return null
+        }
 
         preferredInputDevice = inputDevices.firstOrNull { it.id == chosen.id }
             ?: inputDevices.firstOrNull {
@@ -239,7 +242,6 @@ class BluetoothScoManager(private val context: Context) {
 
     fun destroy() {
         Log.d(TAG, "Destroying BluetoothScoManager")
-        cachedDevice = null
         preferredInputDevice = null
         context.unregisterReceiver(scoStateReceiver)
     }

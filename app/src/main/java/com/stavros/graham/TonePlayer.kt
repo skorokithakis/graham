@@ -18,6 +18,18 @@ private const val SAMPLE_RATE = 44100
 // Time allowed for the playback head to reach the end of the buffer beyond the tone's own duration.
 private const val PLAYBACK_DEADLINE_MARGIN_MS = 1000L
 
+// Full scale is much louder than the spoken replies, so a tone at full amplitude drowns them out
+// and is startling on a headset. The turn tones and the error tone therefore play at a quarter of
+// full scale and fade in and out over the length below, because a sine that starts and ends at
+// full amplitude has a click at each edge. Both numbers are guesses that have not been checked on
+// a headset yet, so they are named here to make a later adjustment after a listening test easy.
+private const val TONE_AMPLITUDE = 0.25
+private const val TONE_FADE_MS = 15
+
+// The thinking tone is quieter than the turn tones: it is only a hint that the server is still
+// working, and it can play often, so it should not carry as far as a tone that marks a turn.
+private const val THINKING_TONE_AMPLITUDE = 0.15
+
 private val MEDIA_ATTRIBUTES = AudioAttributes.Builder()
     .setUsage(AudioAttributes.USAGE_MEDIA)
     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
@@ -28,18 +40,31 @@ private val CALL_MODE_ATTRIBUTES = AudioAttributes.Builder()
     .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
     .build()
 
-private fun generateSine(frequencyHz: Double, durationMs: Int): ShortArray {
+// Fades both edges of the tone linearly over TONE_FADE_MS. The fade is applied after the waveform
+// is generated so that every tone gets the same edges whether it is a steady sine or a sweep.
+private fun applyFadeInAndOut(samples: ShortArray) {
+    val fadeSampleCount = SAMPLE_RATE * TONE_FADE_MS / 1000
+    for (index in 0 until fadeSampleCount) {
+        val gain = index.toDouble() / fadeSampleCount
+        samples[index] = (samples[index] * gain).toInt().toShort()
+        val mirroredIndex = samples.size - 1 - index
+        samples[mirroredIndex] = (samples[mirroredIndex] * gain).toInt().toShort()
+    }
+}
+
+private fun generateSine(frequencyHz: Double, durationMs: Int, amplitude: Double): ShortArray {
     val sampleCount = SAMPLE_RATE * durationMs / 1000
     val samples = ShortArray(sampleCount)
     for (index in 0 until sampleCount) {
         val angle = 2.0 * PI * frequencyHz * index / SAMPLE_RATE
-        samples[index] = (sin(angle) * Short.MAX_VALUE).toInt().toShort()
+        samples[index] = (sin(angle) * amplitude * Short.MAX_VALUE).toInt().toShort()
     }
+    applyFadeInAndOut(samples)
     return samples
 }
 
 // Generates a sine wave that sweeps linearly from startFrequencyHz to endFrequencyHz.
-private fun generateSweep(startFrequencyHz: Double, endFrequencyHz: Double, durationMs: Int): ShortArray {
+private fun generateSweep(startFrequencyHz: Double, endFrequencyHz: Double, durationMs: Int, amplitude: Double): ShortArray {
     val sampleCount = SAMPLE_RATE * durationMs / 1000
     val samples = ShortArray(sampleCount)
     var phase = 0.0
@@ -47,10 +72,13 @@ private fun generateSweep(startFrequencyHz: Double, endFrequencyHz: Double, dura
         val fraction = index.toDouble() / sampleCount
         val instantFrequency = startFrequencyHz + (endFrequencyHz - startFrequencyHz) * fraction
         phase += 2.0 * PI * instantFrequency / SAMPLE_RATE
-        samples[index] = (sin(phase) * Short.MAX_VALUE).toInt().toShort()
+        samples[index] = (sin(phase) * amplitude * Short.MAX_VALUE).toInt().toShort()
     }
+    applyFadeInAndOut(samples)
     return samples
 }
+
+private fun generateSilence(durationMs: Int): ShortArray = ShortArray(SAMPLE_RATE * durationMs / 1000)
 
 private fun playAndRelease(samples: ShortArray, attributes: AudioAttributes) {
     // The playback head can stop advancing when the audio route changes under the track. The
@@ -97,20 +125,39 @@ object TonePlayer {
 
     // Higher of the two turn tones. Marks the start of the user's turn: the microphone is live.
     suspend fun playStartTone(callModeActive: Boolean) {
-        play(generateSine(frequencyHz = 880.0, durationMs = 200), "Start tone", callModeActive)
+        play(generateSine(frequencyHz = 880.0, durationMs = 200, amplitude = TONE_AMPLITUDE), "Start tone", callModeActive)
     }
 
     // Lower of the two turn tones. Marks the end of the user's turn: the VAD closed a speech
     // segment and transcription is starting.
     suspend fun playStopTone(callModeActive: Boolean) {
-        play(generateSine(frequencyHz = 660.0, durationMs = 200), "Stop tone", callModeActive)
+        play(generateSine(frequencyHz = 660.0, durationMs = 200, amplitude = TONE_AMPLITUDE), "Stop tone", callModeActive)
     }
 
     // Descending tone played on /stop to signal end of conversation, distinct from the turn tones.
     // It always plays as media: it sounds when Listening has ended and the headset is back in
     // media mode, and routing it as communication then would send it to the earpiece.
     suspend fun playHangupTone() {
-        play(generateSweep(startFrequencyHz = 880.0, endFrequencyHz = 440.0, durationMs = 500), "Hangup tone", false)
+        play(
+            generateSweep(startFrequencyHz = 880.0, endFrequencyHz = 440.0, durationMs = 500, amplitude = TONE_AMPLITUDE),
+            "Hangup tone",
+            false,
+        )
+    }
+
+    // Marks a turn that ended in an error. Two beeps of the same low pitch cannot be mistaken for
+    // the turn tones, which are higher and always single. It takes callModeActive because a
+    // failure can arrive while the headset is still in call mode.
+    suspend fun playErrorTone(callModeActive: Boolean) {
+        val beep = generateSine(frequencyHz = 330.0, durationMs = 140, amplitude = TONE_AMPLITUDE)
+        val samples = beep + generateSilence(durationMs = 90) + beep
+        play(samples, "Error tone", callModeActive)
+    }
+
+    // Quiet tick that says the chat server is still working on the request. It always plays as
+    // media: it sounds while Listening has already ended and the headset is back in media mode.
+    suspend fun playThinkingTone() {
+        play(generateSine(frequencyHz = 520.0, durationMs = 80, amplitude = THINKING_TONE_AMPLITUDE), "Thinking tone", false)
     }
 
     // While a Bluetooth headset is in call mode, only the communication usage follows the call

@@ -20,10 +20,19 @@
           activity that already owns the recognizer and TTS. A second instance would fight the
           first one for the microphone, and two AudioRecord readers on one device is undefined.
         -->
+        <!--
+          Every change listed in configChanges is one that would otherwise recreate the activity.
+          Recreation keeps the view model, which holds the conversation, but rebuilds the screen,
+          which owns the recorder, the speech player and the Bluetooth manager; the branch of the
+          current state then runs again, so a reply that was being spoken starts over from its
+          beginning and listening restarts with a second start tone. Compose reads the new
+          configuration itself, and the theme is fixed light, so uiMode needs no handler of its own.
+        -->
         <activity
             android:name=".MainActivity"
             android:exported="true"
             android:launchMode="singleTask"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|layoutDirection|locale|fontWeightAdjustment|grammaticalGender|colorMode|touchscreen|mcc|mnc"
             android:windowSoftInputMode="adjustResize">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
