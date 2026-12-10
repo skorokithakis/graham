@@ -365,7 +365,10 @@ fun ConversationScreen(
             state = listState,
             modifier = Modifier.weight(1f),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
+            // Arrangement.spacedBy aligns to the top by default, even with reverseLayout, so a
+            // short conversation would sit at the top of the screen. Bottom alignment keeps it
+            // next to the status bar, like a chat app.
+            verticalArrangement = Arrangement.spacedBy(10.dp, Alignment.Bottom),
             // Anchored to the bottom so a shrinking viewport keeps the newest message's end
             // visible: the StatusBar grows by the waveform in Listening, which would otherwise
             // hide the tail of the last message. Items are reversed to keep the reading order
