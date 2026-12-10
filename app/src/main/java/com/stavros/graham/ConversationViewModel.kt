@@ -135,20 +135,34 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     }
 
     /**
-     * Attaches the audio file of the reply [messageId] to it, so that its bubble can replay it.
-     *
-     * The reply is found by its id rather than as the last bot message, because the file of an
-     * interrupted reply is written once its stream has ended, long after the turn moved on and
-     * later messages exist. A message that is no longer there, because the conversation was
-     * cleared meanwhile, is not brought back. Called on the main thread, both from the screen when
-     * a reply has been spoken and from the download of an interrupted one.
+     * Marks the reply [messageId] as one whose audio is still being received, which its bubble
+     * shows as a disabled play button with a progress ring around it. Called on the main thread
+     * when the reply's recording starts, so a reply that is never spoken is never marked.
      */
-    fun attachTtsAudioPath(messageId: Int, audioFilePath: String) {
+    fun onReplyRecordingStarted(messageId: Int) {
+        updateMessage(messageId) { it.copy(isAudioPending = true) }
+    }
+
+    /**
+     * Ends the wait of the reply [messageId] and attaches [audioFilePath] if any audio arrived, so
+     * that its bubble can replay it; with no file the button disappears. Called on the main thread
+     * when the reply's recording ends.
+     *
+     * The reply is found by its id rather than as the last bot message, because the file is
+     * written once the stream has ended, long after the turn moved on and later messages exist.
+     */
+    fun onReplyAudioReady(messageId: Int, audioFilePath: String?) {
+        updateMessage(messageId) { it.copy(audioFilePath = audioFilePath, isAudioPending = false) }
+    }
+
+    // Updates one message in place. A message that is gone, because the conversation was cleared
+    // meanwhile, is not brought back.
+    private fun updateMessage(messageId: Int, transform: (ChatMessage) -> ChatMessage) {
         val current = _messages.value
         val index = current.indexOfFirst { it.id == messageId }
         if (index == -1) return
         _messages.value = current.toMutableList().also { list ->
-            list[index] = list[index].copy(audioFilePath = audioFilePath)
+            list[index] = transform(list[index])
         }
     }
 

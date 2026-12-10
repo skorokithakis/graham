@@ -34,6 +34,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material3.Button
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -64,6 +65,10 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.CancellationException
 
 private const val TAG = "ConversationScreen"
+
+// The alpha Material gives the content of a disabled button, used here because the waiting button
+// is drawn rather than disabled.
+private const val DISABLED_CONTENT_ALPHA = 0.38f
 
 // The output devices whose removal means the sound can only continue on the phone's own speaker.
 // Removals are reported for inputs as well, and only the output side matters here.
@@ -169,9 +174,11 @@ fun ConversationScreen(
     }
 
     val sonioxTts = remember {
-        SonioxTts(context) { messageId, audioFilePath ->
-            conversationViewModel.attachTtsAudioPath(messageId, audioFilePath)
-        }
+        SonioxTts(
+            context = context,
+            onReplyRecordingStarted = conversationViewModel::onReplyRecordingStarted,
+            onReplyAudioReady = conversationViewModel::onReplyAudioReady,
+        )
     }
 
     // The view model clears a hangup the reply asked for before the playback is cut, so the reply
@@ -489,6 +496,7 @@ private fun MessageBubble(
             PlayButton(
                 messageId = message.id,
                 audioFilePath = message.audioFilePath,
+                isAudioPending = false,
                 isBeingSpoken = false,
                 onInterruptSpeaking = onInterruptSpeaking,
                 conversationState = conversationState,
@@ -530,10 +538,11 @@ private fun MessageBubble(
                 )
             }
         }
-        if (!message.isUser && (message.audioFilePath != null || isBeingSpoken)) {
+        if (!message.isUser && (message.audioFilePath != null || message.isAudioPending || isBeingSpoken)) {
             PlayButton(
                 messageId = message.id,
                 audioFilePath = message.audioFilePath,
+                isAudioPending = message.isAudioPending,
                 isBeingSpoken = isBeingSpoken,
                 onInterruptSpeaking = onInterruptSpeaking,
                 conversationState = conversationState,
@@ -552,6 +561,7 @@ private fun MessageBubble(
 private fun PlayButton(
     messageId: Int,
     audioFilePath: String?,
+    isAudioPending: Boolean,
     isBeingSpoken: Boolean,
     onInterruptSpeaking: () -> Unit,
     conversationState: ConversationState,
@@ -564,6 +574,28 @@ private fun PlayButton(
 ) {
     val isThisMessagePlaying = playingMessageId == messageId
     val showPause = isBeingSpoken || (isThisMessagePlaying && !isPlaybackPaused)
+
+    if (isAudioPending && !isBeingSpoken) {
+        // The reply's audio is still arriving. The ring sits where the button will be and is the
+        // same 36 dp, so the bubble does not move when the file is attached, and the play icon
+        // inside shows what the button is going to be.
+        Box(
+            modifier = Modifier.size(36.dp),
+            contentAlignment = Alignment.Center,
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(36.dp),
+                strokeWidth = 2.dp,
+                color = MaterialTheme.colorScheme.outline,
+            )
+            Icon(
+                imageVector = Icons.Filled.PlayArrow,
+                contentDescription = "The audio of the reply is still arriving",
+                tint = MaterialTheme.colorScheme.onSurface.copy(alpha = DISABLED_CONTENT_ALPHA),
+            )
+        }
+        return
+    }
 
     IconButton(
         enabled = isBeingSpoken || conversationState == ConversationState.Idle,

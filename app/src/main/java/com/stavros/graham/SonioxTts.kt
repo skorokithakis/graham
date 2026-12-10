@@ -110,12 +110,17 @@ class SonioxTtsException(message: String) : Exception(message)
  * [closeConnection] that just ran. The connection of a reply passes to its recording as soon as
  * the reply is created, and the recording is what closes it.
  *
+ * @param onReplyRecordingStarted called on the main thread with the id of a reply as its
+ * recording starts, before any audio of it can have arrived
  * @param onReplyAudioReady called on the main thread with the id of a reply and the file holding
- * its audio, once its stream has ended and the audio received has been written.
+ * its audio, once its stream has ended and the audio received has been written. The file is null
+ * when the stream carried no audio at all, which is how the owner learns that a reply it was
+ * waiting on has nothing to replay.
  */
 class SonioxTts(
     context: Context,
-    private val onReplyAudioReady: (messageId: Int, audioFilePath: String) -> Unit,
+    private val onReplyRecordingStarted: (messageId: Int) -> Unit,
+    private val onReplyAudioReady: (messageId: Int, audioFilePath: String?) -> Unit,
 ) {
     private val settings = Settings(context)
     private val ttsLogDirectory = File(context.cacheDir, "audio_logs/tts")
@@ -183,6 +188,12 @@ class SonioxTts(
         val connection = connection ?: connect()
             ?: throw SonioxTtsException(connectionFailure ?: "The Soniox TTS connection is not open")
 
+        // The settings are read for every reply, so that changes made while the app runs take
+        // effect from the next one. They are read before the reply is marked as recording, so
+        // that nothing between that mark and the start of the recording can fail and leave it set.
+        val voice = settings.sonioxVoice
+        val speed = settings.ttsSpeed
+
         val recording = ReplyRecording(messageId, connection)
         // The connection belongs to the recording from here on, so that the closeConnection() and
         // connect() of this turn and the next can only ever close a connection nobody is using.
@@ -193,9 +204,10 @@ class SonioxTts(
         // Registered on the main thread before the recording can end, and before the playback
         // starts, so that an interrupt or a stop that arrives at once finds it.
         recordings += recording
-        // The settings are read for every reply, so that changes made while the app runs take
-        // effect from the next one.
-        recording.start(text, settings.sonioxVoice, settings.ttsSpeed)
+        // Reported before the recording starts, so that the end of a very short stream is never
+        // announced before the start of it.
+        onReplyRecordingStarted(messageId)
+        recording.start(text, voice, speed)
         try {
             withContext(Dispatchers.IO) {
                 // The playback runs as a coroutine of its own so that [stopPlayback] can cancel
@@ -553,7 +565,9 @@ class SonioxTts(
                 val path = audioFilePath
                 mainHandler.post {
                     recordings -= this
-                    if (path != null) onReplyAudioReady(messageId, path)
+                    // Reported with a null file when nothing arrived, so that a reply waiting on it
+                    // stops waiting and shows no replay button.
+                    onReplyAudioReady(messageId, path)
                 }
             }
         }
