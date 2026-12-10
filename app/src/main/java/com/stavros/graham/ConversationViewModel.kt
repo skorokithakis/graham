@@ -135,12 +135,30 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     }
 
     fun attachTtsAudioPath(audioFilePath: String) {
+        // A playback stopped by an end with an error returns normally, and by then the error
+        // message has been added as the last bot message, so the partial audio would otherwise be
+        // attached to that message instead of the reply. Without tones the ending has already
+        // finished and entered Idle by the time the playback returns, hence the state check.
+        if (_state.value != ConversationState.Speaking || isEndingWithError) return
         val current = _messages.value
         val lastBotIndex = current.indexOfLast { !it.isUser }
         if (lastBotIndex == -1) return
         _messages.value = current.toMutableList().also { list ->
             list[lastBotIndex] = list[lastBotIndex].copy(audioFilePath = audioFilePath)
         }
+    }
+
+    /**
+     * Stops the reply that is being spoken.
+     *
+     * The state is left to [onSpeakingDone], which the screen calls once the playback has ended,
+     * so that the recorder, Bluetooth call mode and the start tone all follow the one path that
+     * every finished reply takes. A hangup the reply asked for is cancelled: the user interrupted
+     * the reply to talk, and carrying the hangup out would end the conversation they wanted.
+     */
+    fun interruptSpeaking() {
+        if (_state.value != ConversationState.Speaking) return
+        pendingStop = false
     }
 
     fun onSpeakingDone() {

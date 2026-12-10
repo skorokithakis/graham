@@ -358,6 +358,22 @@ fun ConversationScreen(
         }
     }
 
+    // While the reply is spoken it has no audio file yet, so the bubble of the last bot message
+    // is the one whose play button becomes the pause button.
+    val speakingMessageId = if (state == ConversationState.Speaking) {
+        messages.lastOrNull { !it.isUser }?.id
+    } else {
+        null
+    }
+
+    // The view model clears a hangup the reply asked for before the playback is cut, so the reply
+    // ends through the same path as a reply that was heard to the end and the turn goes on to
+    // Listening instead of ending.
+    val interruptSpeaking = {
+        conversationViewModel.interruptSpeaking()
+        sonioxTts.stop()
+    }
+
     // The Scaffold in MainActivity already applies innerPadding (top bar + nav bar) to
     // the wrapping Surface, so no additional system-bar inset handling is needed here.
     Column(modifier = Modifier.fillMaxSize()) {
@@ -379,6 +395,8 @@ fun ConversationScreen(
                 MessageBubble(
                     message = message,
                     conversationState = state,
+                    isBeingSpoken = message.id == speakingMessageId,
+                    onInterruptSpeaking = interruptSpeaking,
                     replayPlayer = replayPlayer,
                     onReplayPlayerChanged = { replayPlayer = it },
                     playingMessageId = playingMessageId,
@@ -426,6 +444,8 @@ fun ConversationScreen(
 private fun MessageBubble(
     message: ChatMessage,
     conversationState: ConversationState,
+    isBeingSpoken: Boolean,
+    onInterruptSpeaking: () -> Unit,
     replayPlayer: MediaPlayer?,
     onReplayPlayerChanged: (MediaPlayer?) -> Unit,
     playingMessageId: Int?,
@@ -442,6 +462,8 @@ private fun MessageBubble(
             PlayButton(
                 messageId = message.id,
                 audioFilePath = message.audioFilePath,
+                isBeingSpoken = false,
+                onInterruptSpeaking = onInterruptSpeaking,
                 conversationState = conversationState,
                 replayPlayer = replayPlayer,
                 onReplayPlayerChanged = onReplayPlayerChanged,
@@ -481,10 +503,12 @@ private fun MessageBubble(
                 )
             }
         }
-        if (!message.isUser && message.audioFilePath != null) {
+        if (!message.isUser && (message.audioFilePath != null || isBeingSpoken)) {
             PlayButton(
                 messageId = message.id,
                 audioFilePath = message.audioFilePath,
+                isBeingSpoken = isBeingSpoken,
+                onInterruptSpeaking = onInterruptSpeaking,
                 conversationState = conversationState,
                 replayPlayer = replayPlayer,
                 onReplayPlayerChanged = onReplayPlayerChanged,
@@ -500,7 +524,9 @@ private fun MessageBubble(
 @Composable
 private fun PlayButton(
     messageId: Int,
-    audioFilePath: String,
+    audioFilePath: String?,
+    isBeingSpoken: Boolean,
+    onInterruptSpeaking: () -> Unit,
     conversationState: ConversationState,
     replayPlayer: MediaPlayer?,
     onReplayPlayerChanged: (MediaPlayer?) -> Unit,
@@ -510,12 +536,13 @@ private fun PlayButton(
     onIsPlaybackPausedChanged: (Boolean) -> Unit,
 ) {
     val isThisMessagePlaying = playingMessageId == messageId
-    val showPause = isThisMessagePlaying && !isPlaybackPaused
+    val showPause = isBeingSpoken || (isThisMessagePlaying && !isPlaybackPaused)
 
     IconButton(
-        enabled = conversationState == ConversationState.Idle,
+        enabled = isBeingSpoken || conversationState == ConversationState.Idle,
         onClick = {
             when {
+                isBeingSpoken -> onInterruptSpeaking()
                 isThisMessagePlaying && !isPlaybackPaused -> {
                     replayPlayer?.pause()
                     onIsPlaybackPausedChanged(true)
@@ -532,7 +559,9 @@ private fun PlayButton(
                     onPlayingMessageIdChanged(null)
                     onIsPlaybackPausedChanged(false)
 
-                    if (java.io.File(audioFilePath).exists()) {
+                    // The button of the reply being spoken has no audio file until the playback
+                    // ends, hence the null check.
+                    if (audioFilePath != null && java.io.File(audioFilePath).exists()) {
                         val player = MediaPlayer().apply {
                             setAudioAttributes(
                                 AudioAttributes.Builder()
@@ -560,7 +589,11 @@ private fun PlayButton(
     ) {
         Icon(
             imageVector = if (showPause) PauseIcon else Icons.Filled.PlayArrow,
-            contentDescription = if (showPause) "Pause audio" else "Replay audio",
+            contentDescription = when {
+                isBeingSpoken -> "Stop the reply"
+                showPause -> "Pause audio"
+                else -> "Replay audio"
+            },
             tint = MaterialTheme.colorScheme.onSurfaceVariant,
         )
     }

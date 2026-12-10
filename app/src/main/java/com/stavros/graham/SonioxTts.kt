@@ -99,7 +99,9 @@ class SonioxTts(context: Context) {
     private val ttsLogDirectory = File(context.cacheDir, "audio_logs/tts")
 
     // Set by stop() when the owner ends the turn while a reply is being spoken. The playback
-    // checks it between its writes to the audio track, which is where it can stop at once.
+    // checks it between its writes to the audio track, which is where it can stop at once, and
+    // treats the failure abort() raises in its wait for audio as the end of the stream, so the
+    // chunks received until then are still written to the WAV and can be replayed.
     @Volatile private var stopped = false
 
     // The connection of the turn in progress, or null when there is none because none was
@@ -132,7 +134,8 @@ class SonioxTts(context: Context) {
      *
      * @param text the reply with its Markdown removed
      * @return the path of the WAV file holding the spoken reply, or null when there was nothing
-     * to speak or Soniox returned no audio for it.
+     * to speak or Soniox returned no audio for it. When the playback is stopped through [stop],
+     * the file holds the audio received until the stop.
      * @throws SonioxTtsException when the reply could not be spoken
      */
     suspend fun speak(text: String): String? {
@@ -147,8 +150,10 @@ class SonioxTts(context: Context) {
         val connection = connection ?: connect()
             ?: throw SonioxTtsException(connectionFailure ?: "The Soniox TTS connection is not open")
 
+        // Reset on the main thread, before the playback is handed to another thread, so that a
+        // stop() arriving right after speak() started cannot be overwritten by a later reset.
+        stopped = false
         return withContext(Dispatchers.IO) {
-            stopped = false
             // The settings are read for every reply, so that changes made while the app runs take
             // effect from the next one.
             connection.startStream(text, settings.sonioxVoice, settings.ttsSpeed)
@@ -215,7 +220,17 @@ class SonioxTts(context: Context) {
             track.play()
 
             while (true) {
-                val chunk = connection.receiveAudioChunk() ?: break
+                val chunk = try {
+                    connection.receiveAudioChunk()
+                } catch (exception: SonioxTtsException) {
+                    // abort() wakes a playback that is waiting for audio, and stop() is the only
+                    // caller of it. A tap on the pause button has to end the reply the way the end
+                    // of the stream does, so that the chunks received so far are written to the
+                    // WAV and stay replayable; a failure that ended the connection for any other
+                    // reason still throws.
+                    if (stopped) return
+                    throw exception
+                } ?: break
                 chunks += chunk
 
                 var offset = 0
