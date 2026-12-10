@@ -349,9 +349,12 @@ fun ConversationScreen(
 
     val listState = rememberLazyListState()
 
+    // Index 0 of the reversed list is the newest message, and the newest item sits at the
+    // bottom edge, so scrolling to it reveals the end of a reply taller than the screen
+    // rather than its first line.
     LaunchedEffect(messages.size) {
         if (messages.isNotEmpty()) {
-            listState.animateScrollToItem(messages.size - 1)
+            listState.animateScrollToItem(0)
         }
     }
 
@@ -363,8 +366,13 @@ fun ConversationScreen(
             modifier = Modifier.weight(1f),
             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
+            // Anchored to the bottom so a shrinking viewport keeps the newest message's end
+            // visible: the StatusBar grows by the waveform in Listening, which would otherwise
+            // hide the tail of the last message. Items are reversed to keep the reading order
+            // oldest at the top, newest at the bottom.
+            reverseLayout = true,
         ) {
-            items(messages, key = { it.id }) { message ->
+            items(messages.asReversed(), key = { it.id }) { message ->
                 MessageBubble(
                     message = message,
                     conversationState = state,
