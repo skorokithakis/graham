@@ -134,17 +134,21 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         _state.value = ConversationState.Speaking
     }
 
-    fun attachTtsAudioPath(audioFilePath: String) {
-        // A playback stopped by an end with an error returns normally, and by then the error
-        // message has been added as the last bot message, so the partial audio would otherwise be
-        // attached to that message instead of the reply. Without tones the ending has already
-        // finished and entered Idle by the time the playback returns, hence the state check.
-        if (_state.value != ConversationState.Speaking || isEndingWithError) return
+    /**
+     * Attaches the audio file of the reply [messageId] to it, so that its bubble can replay it.
+     *
+     * The reply is found by its id rather than as the last bot message, because the file of an
+     * interrupted reply is written once its stream has ended, long after the turn moved on and
+     * later messages exist. A message that is no longer there, because the conversation was
+     * cleared meanwhile, is not brought back. Called on the main thread, both from the screen when
+     * a reply has been spoken and from the download of an interrupted one.
+     */
+    fun attachTtsAudioPath(messageId: Int, audioFilePath: String) {
         val current = _messages.value
-        val lastBotIndex = current.indexOfLast { !it.isUser }
-        if (lastBotIndex == -1) return
+        val index = current.indexOfFirst { it.id == messageId }
+        if (index == -1) return
         _messages.value = current.toMutableList().also { list ->
-            list[lastBotIndex] = list[lastBotIndex].copy(audioFilePath = audioFilePath)
+            list[index] = list[index].copy(audioFilePath = audioFilePath)
         }
     }
 

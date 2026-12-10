@@ -6,12 +6,17 @@ import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioTimestamp
 import android.media.AudioTrack
+import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.util.Base64
 import android.util.Log
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -89,20 +94,44 @@ class SonioxTtsException(message: String) : Exception(message)
  * connection per turn and no retry: a failure ends the turn through the exception [speak]
  * throws.
  *
- * Every connection is opened and closed on the main thread, which is the thread the owner's
- * effects run on. Only the playback of [speak] runs elsewhere, and it keeps the connection it
+ * Every reply is received by a recording of its own, which is the only reader of its connection
+ * and keeps every chunk it reads, while the playback plays the chunks the recording forwards to
+ * it. That is what lets an interrupted reply keep downloading after [interrupt] has stopped the
+ * sound: the recording outlives the [speak] that started it, hence a scope of this class for the
+ * recordings. The file of a reply is always written by its recording and reaches the owner
+ * through [onReplyAudioReady], never as the return value of [speak], so the audio received is
+ * kept whatever ended the stream, the end of the turn included.
+ *
+ * Every connection of a turn is opened and closed on the main thread, which is the thread the
+ * owner's effects run on, and the same goes for [interrupt], [stop] and the list of recordings.
+ * Only the recordings and the playback of [speak] run elsewhere, and each keeps the connection it
  * was given instead of looking one up, so a connection cannot be opened behind the back of a
- * [closeConnection] that just ran.
+ * [closeConnection] that just ran. A connection whose reply was interrupted is closed by its
+ * recording, which is the only owner left to it.
+ *
+ * @param onReplyAudioReady called on the main thread with the id of a reply and the file holding
+ * its audio, once its stream has ended and the audio received has been written.
  */
-class SonioxTts(context: Context) {
+class SonioxTts(
+    context: Context,
+    private val onReplyAudioReady: (messageId: Int, audioFilePath: String) -> Unit,
+) {
     private val settings = Settings(context)
     private val ttsLogDirectory = File(context.cacheDir, "audio_logs/tts")
+    private val mainHandler = Handler(Looper.getMainLooper())
 
-    // Set by stop() when the owner ends the turn while a reply is being spoken. The playback
-    // checks it between its writes to the audio track, which is where it can stop at once, and
-    // treats the failure abort() raises in its wait for audio as the end of the stream, so the
-    // chunks received until then are still written to the WAV and can be replayed.
-    @Volatile private var stopped = false
+    // The recordings outlive the speak() that started them when their reply is interrupted, so they
+    // run on this scope instead of the caller's coroutine. It is a supervisor scope, because one
+    // recording that ends badly must not cancel another.
+    private val recordingScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    // The reply being spoken, or null when none is. Only its playback belongs to the turn; the
+    // recording goes on without it once the reply is interrupted.
+    private var replyInProgress: ReplyRecording? = null
+
+    // Every reply whose audio is still arriving, the one being spoken included, so that stop() can
+    // end them all and keep what arrived. Only used on the main thread.
+    private val recordings = mutableListOf<ReplyRecording>()
 
     // The connection of the turn in progress, or null when there is none because none was
     // requested or [connectionFailure] says why it could not be opened. Both are only used on
@@ -129,19 +158,21 @@ class SonioxTts(context: Context) {
     }
 
     /**
-     * Speaks one reply and plays it, returning only after the audio has been played. Has to be
-     * called on the main thread, like everything else that handles the connection.
+     * Speaks one reply and plays it, returning only after the audio has been played or the reply
+     * has been interrupted. Has to be called on the main thread, like everything else that handles
+     * the connection. The reply's file is not returned: it is attached through
+     * [onReplyAudioReady] whenever the recording finishes, which can be long after this returns.
      *
      * @param text the reply with its Markdown removed
-     * @return the path of the WAV file holding the spoken reply, or null when there was nothing
-     * to speak or Soniox returned no audio for it. When the playback is stopped through [stop],
-     * the file holds the audio received until the stop.
-     * @throws SonioxTtsException when the reply could not be spoken
+     * @param messageId the message the reply is shown as, carried to [onReplyAudioReady] so that
+     * the file is attached to that message rather than to whatever is newest
+     * @throws SonioxTtsException when the reply could not be spoken; the audio received until then
+     * is still written and attached
      */
-    suspend fun speak(text: String): String? {
+    suspend fun speak(text: String, messageId: Int) {
         // A reply can consist of nothing but Markdown, which leaves nothing to speak once it is
         // removed, and a stream has to be started with text.
-        if (text.isBlank()) return null
+        if (text.isBlank()) return
 
         // The screen opens the connection when the transcript is sent, so that connecting is over
         // by the time the reply arrives. The reply can arrive within the same frame as the
@@ -150,26 +181,58 @@ class SonioxTts(context: Context) {
         val connection = connection ?: connect()
             ?: throw SonioxTtsException(connectionFailure ?: "The Soniox TTS connection is not open")
 
-        // Reset on the main thread, before the playback is handed to another thread, so that a
-        // stop() arriving right after speak() started cannot be overwritten by a later reset.
-        stopped = false
-        return withContext(Dispatchers.IO) {
-            // The settings are read for every reply, so that changes made while the app runs take
-            // effect from the next one.
-            connection.startStream(text, settings.sonioxVoice, settings.ttsSpeed)
-
-            val chunks = mutableListOf<ShortArray>()
-            playAudio(connection, chunks)
-            if (chunks.isEmpty()) null else writeTtsLog(chunks)
+        val recording = ReplyRecording(messageId, connection)
+        replyInProgress = recording
+        // Registered on the main thread before the recording can end, and before the playback
+        // starts, so that an interrupt or a stop that arrives at once finds it.
+        recordings += recording
+        // The settings are read for every reply, so that changes made while the app runs take
+        // effect from the next one.
+        recording.start(text, settings.sonioxVoice, settings.ttsSpeed)
+        try {
+            withContext(Dispatchers.IO) {
+                // The playback runs as a coroutine of its own so that [interrupt] can cancel it
+                // where it waits for the next chunk, which is the one wait a flag alone would not
+                // end. The recording is untouched by that and keeps receiving the stream.
+                val playback = launch(start = CoroutineStart.LAZY) { playAudio(recording) }
+                recording.playback = playback
+                playback.start()
+                playback.join()
+            }
+        } finally {
+            // Only this reply's own entry is cleared, since the turn may already have moved on to
+            // another reply.
+            if (replyInProgress === recording) replyInProgress = null
         }
     }
 
-    // Stops the playback that is running. The connection is dropped instead of asking Soniox to
-    // cancel the stream: a request to cancel a stream that has not been started yet is refused
-    // by Soniox, and the next turn opens a new connection anyway.
+    /**
+     * Ends the playback of the reply being spoken without ending its recording.
+     *
+     * The rest of the stream keeps arriving, and the recording writes it to the reply's file when
+     * the stream ends. Nothing happens when no reply is being spoken, such as when the interrupt
+     * arrives after the playback already ended.
+     */
+    fun interrupt() {
+        val recording = replyInProgress ?: return
+        // The rest of the stream belongs to the recording now, so neither the closeConnection() of
+        // the end of this turn nor the connect() of the next one may close its connection.
+        if (connection === recording.connection) connection = null
+        recording.cancelPlayback()
+    }
+
+    /**
+     * Ends every reply still being received, the one being spoken included.
+     *
+     * The sound stops at once, and each recording writes the audio that arrived, attaches it to
+     * its reply and closes its connection. Stop, an ending with an error and the screen going
+     * away all want exactly that.
+     */
     fun stop() {
-        stopped = true
-        connection?.abort()
+        // The reply in progress is reached through its own reference as well, because a recording
+        // can finish and leave the list while its playback still has audio queued to play.
+        replyInProgress?.cancelPlayback()
+        for (recording in recordings.toList()) recording.abort()
     }
 
     // Opens a new connection, or records why that was not possible. Returns null in the latter
@@ -186,7 +249,7 @@ class SonioxTts(context: Context) {
         return Connection(credentials).also { connection = it }
     }
 
-    private fun writeTtsLog(chunks: List<ShortArray>): String {
+    private fun writeTtsLog(messageId: Int, chunks: List<ShortArray>): String {
         val samples = ShortArray(chunks.sumOf { it.size })
         var offset = 0
         for (chunk in chunks) {
@@ -195,16 +258,21 @@ class SonioxTts(context: Context) {
         }
 
         val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmssSSS"))
-        val file = File(ttsLogDirectory, "tts_$timestamp.wav")
+        // The message id keeps two replies of the same run apart even when their files are named in
+        // the same millisecond; the timestamp separates the runs, which start their ids again.
+        val file = File(ttsLogDirectory, "tts_${messageId}_$timestamp.wav")
         WavWriter.write(file, samples, SAMPLE_RATE)
         Log.d(TAG, "TTS audio written to ${file.absolutePath}")
         return file.absolutePath
     }
 
-    // Plays the audio of the connection's stream as it arrives, adding every chunk to [chunks].
-    // Returns when the stream has ended and its audio has been played, and throws when the
-    // connection failed or the stream stopped sending audio.
-    private suspend fun playAudio(connection: Connection, chunks: MutableList<ShortArray>) {
+    // Plays the chunks the recording forwards, as they arrive. Returns when the stream has ended
+    // or the playback has been cancelled by an interrupt or a stop, and throws when the stream
+    // failed, which the recording reports through the channel.
+    private suspend fun playAudio(recording: ReplyRecording) {
+        // An interrupt or a stop that arrived before this job was assigned has no job to cancel
+        // yet, so its flag is checked here.
+        if (recording.isPlaybackCancelled) return
         // One buffer of the track, in bytes. Its size is how much silence is written after the
         // last chunk of speech, see below.
         val bufferSize = AudioTrack.getMinBufferSize(
@@ -213,6 +281,7 @@ class SonioxTts(context: Context) {
             AudioFormat.ENCODING_PCM_16BIT,
         )
         val track = buildAudioTrack(bufferSize)
+        var playedSampleCount = 0
         try {
             // The track is started before the first chunk arrives. Starting a track takes tens of
             // milliseconds on some devices, which would otherwise be added to the time until the
@@ -220,23 +289,12 @@ class SonioxTts(context: Context) {
             track.play()
 
             while (true) {
-                val chunk = try {
-                    connection.receiveAudioChunk()
-                } catch (exception: SonioxTtsException) {
-                    // abort() wakes a playback that is waiting for audio, and stop() is the only
-                    // caller of it. A tap on the pause button has to end the reply the way the end
-                    // of the stream does, so that the chunks received so far are written to the
-                    // WAV and stay replayable; a failure that ended the connection for any other
-                    // reason still throws.
-                    if (stopped) return
-                    throw exception
-                } ?: break
-                chunks += chunk
+                val chunk = recording.nextPlaybackChunk() ?: break
+                playedSampleCount += chunk.size
 
                 var offset = 0
                 while (offset < chunk.size) {
                     currentCoroutineContext().ensureActive()
-                    if (stopped) return
                     // A write that copied nothing returns zero and a failed one a negative code.
                     // Ending on either is better than asking again for ever.
                     val written = track.write(chunk, offset, chunk.size - offset)
@@ -260,12 +318,10 @@ class SonioxTts(context: Context) {
             // does not always report the end: in the streaming mode a short rest of audio that
             // follows a moment where the track ran dry may never be played, and the head then
             // stops short of the last sample for good.
-            val sampleCount = chunks.sumOf { it.size }
             var previousPosition = track.playbackHeadPosition
             var lastProgressTime = SystemClock.elapsedRealtime()
-            while (previousPosition < sampleCount) {
+            while (previousPosition < playedSampleCount) {
                 currentCoroutineContext().ensureActive()
-                if (stopped) return
                 delay(10)
 
                 val position = track.playbackHeadPosition
@@ -278,7 +334,7 @@ class SonioxTts(context: Context) {
             }
             // The loop leaves at the end of the speech or at the stall timeout, and the second
             // case leaves the observed position short of the last speech frame.
-            val headPassedLastSpeechFrame = previousPosition >= sampleCount
+            val headPassedLastSpeechFrame = previousPosition >= playedSampleCount
 
             // Bluetooth stacks (A2DP and LE Audio) buffer audio beyond what the audio track has
             // consumed, and stopping the track before those buffers drain cuts off about the
@@ -299,18 +355,17 @@ class SonioxTts(context: Context) {
                 // the fixed second of the fallback.
                 val drainWaitMilliseconds = bluetoothDrainWaitMilliseconds(
                     track = track,
-                    speechFrameCount = sampleCount,
+                    speechFrameCount = playedSampleCount,
                     headPassedLastSpeechFrame = headPassedLastSpeechFrame,
                 )
                 // The deadline is on the monotonic clock and each step waits the time that is
                 // really left, so the scheduler overshoot of one delay does not add up over the
-                // many steps of a long wait. The steps still check for cancellation and stop()
-                // like the head wait above.
+                // many steps of a long wait. The steps still check for cancellation, like the head
+                // wait above.
                 val drainDeadlineNanoseconds =
                     System.nanoTime() + drainWaitMilliseconds * NANOSECONDS_PER_MILLISECOND
                 while (true) {
                     currentCoroutineContext().ensureActive()
-                    if (stopped) return
                     val remainingNanoseconds = drainDeadlineNanoseconds - System.nanoTime()
                     if (remainingNanoseconds <= 0) break
                     val stepMilliseconds = minOf(
@@ -327,8 +382,8 @@ class SonioxTts(context: Context) {
                 // The track was already stopped.
             } finally {
                 // Releasing is what ends the sound at once. Without it, audio already handed to
-                // the track keeps playing when the playback was cut short by stop() or by
-                // cancellation.
+                // the track keeps playing when the playback was cut short by a stop or by an
+                // interrupt.
                 track.release()
             }
         }
@@ -394,8 +449,116 @@ class SonioxTts(context: Context) {
     }
 
     /**
-     * One connection to Soniox, open for the duration of one turn and carrying the one stream
-     * of that turn.
+     * Receives the one stream of one reply, from its first chunk to its last, and writes all of it
+     * to a file.
+     *
+     * The recording and the playback are separate coroutines: the recording is the only reader of
+     * the connection, so a chunk is part of the file as soon as it arrives, whether the playback
+     * has played it, is a long way behind, or has been cancelled by an interrupt. The playback
+     * reads the chunks the recording forwards to it.
+     */
+    private inner class ReplyRecording(
+        private val messageId: Int,
+        val connection: Connection,
+    ) {
+        // Everything received, which is what the file holds. Only the recording coroutine touches
+        // it.
+        private val chunks = mutableListOf<ShortArray>()
+
+        // The chunks the playback has not read yet. The recording is the only sender, and closing
+        // it is how the playback learns that the stream has ended.
+        private val playbackChunks = Channel<ShortArray>(Channel.UNLIMITED)
+
+        // The playback coroutine, so that interrupt() and an abort can end its wait for audio at
+        // once. Assigned on the playback's thread and read on the main thread.
+        @Volatile var playback: Job? = null
+
+        // Set when the playback has to end: by an interrupt, or by the turn ending. It is checked
+        // before the playback starts, because an interrupt can arrive between the reply being
+        // registered and its playback job being assigned, and then there is no job to cancel.
+        // Written on the main thread, read by the playback.
+        @Volatile var isPlaybackCancelled = false
+
+        // Set when the turn ends the recording from its side, which is not a failure of the
+        // stream. Written on the main thread, read by the recording.
+        @Volatile private var isAborted = false
+
+        fun start(text: String, voice: String, speed: Float) {
+            recordingScope.launch { record(text, voice, speed) }
+        }
+
+        fun cancelPlayback() {
+            isPlaybackCancelled = true
+            playback?.cancel()
+        }
+
+        fun abort() {
+            isAborted = true
+            // The sound stops now, rather than when the recording notices the closed connection.
+            cancelPlayback()
+            connection.abort()
+        }
+
+        // Where the playback waits for audio. The failure of a stream is thrown at it from here,
+        // which is how it still reaches speak(), as the exception of the channel it was closed
+        // with.
+        suspend fun nextPlaybackChunk(): ShortArray? {
+            val result = playbackChunks.receiveCatching()
+            result.exceptionOrNull()?.let { throw it }
+            return result.getOrNull()
+        }
+
+        private suspend fun record(text: String, voice: String, speed: Float) {
+            var failure: SonioxTtsException? = null
+            try {
+                // The stream is started here, because the recording is the only reader of the
+                // connection from its first message on.
+                connection.startStream(text, voice, speed)
+                while (true) {
+                    val chunk = connection.receiveAudioChunk() ?: break
+                    chunks += chunk
+                    playbackChunks.trySend(chunk)
+                }
+            } catch (exception: SonioxTtsException) {
+                // A stall, a Soniox error or a dropped connection. The playback is told through
+                // its channel, so that speak() reports it exactly as it always has.
+                failure = exception
+            } finally {
+                // A stream that ended on its own is not an error, and neither is one the turn ended
+                // itself, so the playback is not given a failure for those two.
+                if (failure == null || isAborted) playbackChunks.close() else playbackChunks.close(failure)
+                // The stream is over, so the connection is not left open: once the reply was
+                // interrupted it is no longer the turn's connection, so nothing else would end it,
+                // and Soniox limits how many a key may hold at once.
+                connection.close()
+                finish()
+            }
+        }
+
+        private fun finish() {
+            var audioFilePath: String? = null
+            try {
+                // A reply whose stream carried no audio at all keeps no file and gets no replay
+                // button; anything else is worth replaying, however the stream ended.
+                if (chunks.isNotEmpty()) audioFilePath = writeTtsLog(messageId, chunks)
+            } catch (exception: Exception) {
+                // The file only feeds a replay button, so a write that fails is logged and the
+                // reply is left without audio. Letting it out would end the recording scope, and
+                // with it the app.
+                Log.e(TAG, "Writing the audio of reply $messageId failed", exception)
+            } finally {
+                val path = audioFilePath
+                mainHandler.post {
+                    recordings -= this
+                    if (path != null) onReplyAudioReady(messageId, path)
+                }
+            }
+        }
+    }
+
+    /**
+     * One connection to Soniox, open for the duration of one turn, or for as long as the recording
+     * of a reply that was interrupted needs it, and carrying the one stream of that turn.
      *
      * A connection keeps its own audio channel and its own record of failure. Everything a late
      * callback reports about a connection that was already closed stays on that connection, so
@@ -411,7 +574,7 @@ class SonioxTts(context: Context) {
         // OkHttp may call them on another thread before the constructor has assigned it.
         private val webSocket: WebSocket
 
-        // OkHttp delivers the audio on its own thread while the playback reads it on another, so
+        // OkHttp delivers the audio on its own thread while the recording reads it on another, so
         // the audio travels through a channel instead of a buffer that both sides would have to
         // lock.
         private val audioChunks = Channel<ShortArray>(Channel.UNLIMITED)
@@ -424,7 +587,7 @@ class SonioxTts(context: Context) {
         @Volatile private var failureMessage: String? = null
 
         // When the last audio message arrived, measured from the start of the stream until the
-        // first one does. Written by OkHttp's thread and read by the playback.
+        // first one does. Written by OkHttp's thread and read by the recording.
         @Volatile private var lastAudioArrivalTime = 0L
 
         init {
@@ -482,13 +645,13 @@ class SonioxTts(context: Context) {
         }
 
         /**
-         * Returns the next audio chunk of the stream, or null once the stream has ended.
+         * Returns the next audio chunk of the stream, or null once the stream has ended, and is
+         * only called by the recording of the reply, between the start and the end of its stream.
+         * No stream is watched while the connection only waits for the chat server.
          *
-         * The stall watch is on the arrival of audio and not on the waiting of the playback:
-         * audio that is queued is handed over at once however long ago it arrived, so a playback
-         * that never waits would not notice that the stream had stopped answering. Since this is
-         * only called between the start and the end of a stream, no stream is watched while the
-         * connection only waits for the chat server.
+         * The stall watch is on the arrival of audio and not on the reading of it: audio that is
+         * queued is handed over at once however long ago it arrived, so a reader that keeps up
+         * would not otherwise notice that the stream had stopped answering.
          *
          * @throws SonioxTtsException when the connection failed, or no audio has arrived for
          * [AUDIO_TIMEOUT_MILLISECONDS]
@@ -515,9 +678,10 @@ class SonioxTts(context: Context) {
             return result.getOrNull()
         }
 
-        // Drops the connection at once, for when the owner stops the turn while a reply is being
-        // spoken. The playback waiting for audio is woken by it, since receiving from a closed
-        // channel throws the exception it was closed with.
+        // Drops the connection at once, for when the owner ends the turn: while a reply is being
+        // spoken, or while the recording of a reply that was interrupted is still running. The
+        // waiter, the recording, is woken by it, since receiving from a closed channel throws the
+        // exception it was closed with.
         fun abort() {
             if (!isEnded.compareAndSet(false, true)) return
             audioChunks.close(SonioxTtsException("The speech was stopped"))
@@ -525,7 +689,8 @@ class SonioxTts(context: Context) {
             webSocket.cancel()
         }
 
-        // Ends the connection from this side once the turn is over. The close is graceful, meaning
+        // Ends the connection from this side once the turn is over, or once the recording that
+        // outlived its turn has received the rest of the stream. The close is graceful, meaning
         // that what is still queued for the socket, such as the cancellation of a stream, is
         // written before the connection is dropped.
         fun close() {

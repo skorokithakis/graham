@@ -168,14 +168,19 @@ fun ConversationScreen(
         )
     }
 
-    val sonioxTts = remember { SonioxTts(context) }
+    val sonioxTts = remember {
+        SonioxTts(context) { messageId, audioFilePath ->
+            conversationViewModel.attachTtsAudioPath(messageId, audioFilePath)
+        }
+    }
 
     // The view model clears a hangup the reply asked for before the playback is cut, so the reply
     // ends through the same path as a reply that was heard to the end and the turn goes on to
-    // Listening instead of ending.
+    // Listening instead of ending. Only the sound is cut: an interrupted reply keeps downloading,
+    // so its bubble can play the whole of it once the stream has ended.
     val interruptSpeaking = {
         conversationViewModel.interruptSpeaking()
-        sonioxTts.stop()
+        sonioxTts.interrupt()
     }
 
     val mediaSessionActive = state != ConversationState.Idle
@@ -201,10 +206,13 @@ fun ConversationScreen(
         // so the view model asks the screen for that step. The flag it returns is read here, while
         // call mode is still up.
         conversationViewModel.stopAudioForError = {
+            // A reply that is being spoken, or one that was interrupted and is still arriving, ends
+            // here before the tone: the sound stops at once and the audio that arrived is kept and
+            // attached when its recording has written it.
+            sonioxTts.stop()
             when (conversationViewModel.state.value) {
                 ConversationState.Listening -> speechManager.stopListening()
-                ConversationState.Speaking -> sonioxTts.stop()
-                ConversationState.Sending, ConversationState.Idle -> Unit
+                ConversationState.Sending, ConversationState.Speaking, ConversationState.Idle -> Unit
             }
             scoManager.isCallModeConfirmed
         }
@@ -294,13 +302,12 @@ fun ConversationScreen(
                 isPlaybackPaused = false
                 speechManager.stopListening()
                 scoManager.stop(audioManager)
-                val text = messages.lastOrNull { !it.isUser }?.text
-                if (text != null) {
+                val reply = messages.lastOrNull { !it.isUser }
+                if (reply != null) {
                     try {
-                        val audioFilePath = sonioxTts.speak(stripMarkdown(text))
-                        if (audioFilePath != null) {
-                            conversationViewModel.attachTtsAudioPath(audioFilePath)
-                        }
+                        // The reply's file is attached by its recording, which can be long after
+                        // this returns when the reply is interrupted.
+                        sonioxTts.speak(stripMarkdown(reply.text), reply.id)
                         conversationViewModel.onSpeakingDone()
                     } catch (exception: Exception) {
                         if (exception is CancellationException) throw exception
