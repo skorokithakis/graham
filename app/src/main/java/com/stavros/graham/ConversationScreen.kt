@@ -180,7 +180,7 @@ fun ConversationScreen(
     // so its bubble can play the whole of it once the stream has ended.
     val interruptSpeaking = {
         conversationViewModel.interruptSpeaking()
-        sonioxTts.interrupt()
+        sonioxTts.stopPlayback()
     }
 
     val mediaSessionActive = state != ConversationState.Idle
@@ -206,10 +206,9 @@ fun ConversationScreen(
         // so the view model asks the screen for that step. The flag it returns is read here, while
         // call mode is still up.
         conversationViewModel.stopAudioForError = {
-            // A reply that is being spoken, or one that was interrupted and is still arriving, ends
-            // here before the tone: the sound stops at once and the audio that arrived is kept and
-            // attached when its recording has written it.
-            sonioxTts.stop()
+            // The sound of the reply has to end before the tone. Its recording goes on receiving
+            // the rest of the stream, so the reply is still attached in full afterwards.
+            sonioxTts.stopPlayback()
             when (conversationViewModel.state.value) {
                 ConversationState.Listening -> speechManager.stopListening()
                 ConversationState.Sending, ConversationState.Speaking, ConversationState.Idle -> Unit
@@ -239,7 +238,8 @@ fun ConversationScreen(
             replayPlayer?.stop()
             replayPlayer?.release()
             replayPlayer = null
-            sonioxTts.stop()
+            sonioxTts.stopPlayback()
+            sonioxTts.abortRecordings()
             sonioxTts.closeConnection()
             speechManager.stopListening()
             scoManager.stop(audioManager)
@@ -336,7 +336,10 @@ fun ConversationScreen(
             ConversationState.Idle -> {
                 speechManager.stopListening()
                 scoManager.stop(audioManager)
-                sonioxTts.stop()
+                // Only the sound ends here. A reply that was interrupted is still arriving, and
+                // replay is only offered in Idle, so the Stop that precedes a replay must not cut
+                // its recording short.
+                sonioxTts.stopPlayback()
                 sonioxTts.closeConnection()
                 audioManager.abandonAudioFocusRequest(audioFocusRequest)
                 context.stopService(Intent(context, ConversationService::class.java))

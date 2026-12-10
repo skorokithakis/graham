@@ -96,18 +96,19 @@ class SonioxTtsException(message: String) : Exception(message)
  *
  * Every reply is received by a recording of its own, which is the only reader of its connection
  * and keeps every chunk it reads, while the playback plays the chunks the recording forwards to
- * it. That is what lets an interrupted reply keep downloading after [interrupt] has stopped the
- * sound: the recording outlives the [speak] that started it, hence a scope of this class for the
- * recordings. The file of a reply is always written by its recording and reaches the owner
+ * it. That is what lets an interrupted reply keep downloading after [stopPlayback] has stopped
+ * the sound: the recording outlives the [speak] that started it, hence a scope of this class for
+ * the recordings. The file of a reply is always written by its recording and reaches the owner
  * through [onReplyAudioReady], never as the return value of [speak], so the audio received is
  * kept whatever ended the stream, the end of the turn included.
  *
  * Every connection of a turn is opened and closed on the main thread, which is the thread the
- * owner's effects run on, and the same goes for [interrupt], [stop] and the list of recordings.
+ * owner's effects run on, and the same goes for [stopPlayback], [abortRecordings] and the list
+ * of recordings.
  * Only the recordings and the playback of [speak] run elsewhere, and each keeps the connection it
  * was given instead of looking one up, so a connection cannot be opened behind the back of a
- * [closeConnection] that just ran. A connection whose reply was interrupted is closed by its
- * recording, which is the only owner left to it.
+ * [closeConnection] that just ran. The connection of a reply passes to its recording as soon as
+ * the reply is created, and the recording is what closes it.
  *
  * @param onReplyAudioReady called on the main thread with the id of a reply and the file holding
  * its audio, once its stream has ended and the audio received has been written.
@@ -129,8 +130,8 @@ class SonioxTts(
     // recording goes on without it once the reply is interrupted.
     private var replyInProgress: ReplyRecording? = null
 
-    // Every reply whose audio is still arriving, the one being spoken included, so that stop() can
-    // end them all and keep what arrived. Only used on the main thread.
+    // Every reply whose audio is still arriving, the one being spoken included, so that
+    // abortRecordings() can end them all and keep what arrived. Only used on the main thread.
     private val recordings = mutableListOf<ReplyRecording>()
 
     // The connection of the turn in progress, or null when there is none because none was
@@ -150,7 +151,8 @@ class SonioxTts(
 
     // Ends the connection of the turn in progress, if one is open. Nothing is billed for a
     // connection that is only open, but it counts against Soniox's connection limit for as long
-    // as it stays open, so it is not left open between turns.
+    // as it stays open, so it is not left open between turns. Only a connection no reply has
+    // taken yet is ever here: a reply's connection belongs to its recording.
     fun closeConnection() {
         connection?.close()
         connection = null
@@ -182,6 +184,11 @@ class SonioxTts(
             ?: throw SonioxTtsException(connectionFailure ?: "The Soniox TTS connection is not open")
 
         val recording = ReplyRecording(messageId, connection)
+        // The connection belongs to the recording from here on, so that the closeConnection() and
+        // connect() of this turn and the next can only ever close a connection nobody is using.
+        // The turn's own field would otherwise let a Stop, whose effect is cancelled before the
+        // Idle branch runs, cut a reply that is still arriving.
+        this.connection = null
         replyInProgress = recording
         // Registered on the main thread before the recording can end, and before the playback
         // starts, so that an interrupt or a stop that arrives at once finds it.
@@ -191,9 +198,9 @@ class SonioxTts(
         recording.start(text, settings.sonioxVoice, settings.ttsSpeed)
         try {
             withContext(Dispatchers.IO) {
-                // The playback runs as a coroutine of its own so that [interrupt] can cancel it
-                // where it waits for the next chunk, which is the one wait a flag alone would not
-                // end. The recording is untouched by that and keeps receiving the stream.
+                // The playback runs as a coroutine of its own so that [stopPlayback] can cancel
+                // it where it waits for the next chunk, which is the one wait a flag alone would
+                // not end. The recording is untouched by that and keeps receiving the stream.
                 val playback = launch(start = CoroutineStart.LAZY) { playAudio(recording) }
                 recording.playback = playback
                 playback.start()
@@ -207,31 +214,27 @@ class SonioxTts(
     }
 
     /**
-     * Ends the playback of the reply being spoken without ending its recording.
+     * Ends the sound of the reply being spoken, and only its sound.
      *
-     * The rest of the stream keeps arriving, and the recording writes it to the reply's file when
-     * the stream ends. Nothing happens when no reply is being spoken, such as when the interrupt
-     * arrives after the playback already ended.
+     * Its recording keeps receiving the rest of the stream, so the whole reply is still attached
+     * to it when the stream ends. Nothing happens when no reply is being spoken, such as when an
+     * interrupt arrives after the playback already ended.
      */
-    fun interrupt() {
-        val recording = replyInProgress ?: return
-        // The rest of the stream belongs to the recording now, so neither the closeConnection() of
-        // the end of this turn nor the connect() of the next one may close its connection.
-        if (connection === recording.connection) connection = null
-        recording.cancelPlayback()
+    fun stopPlayback() {
+        // The reply in progress is reached through its own reference, because its recording can
+        // already have finished and left the list while its audio is still playing.
+        replyInProgress?.cancelPlayback()
     }
 
     /**
      * Ends every reply still being received, the one being spoken included.
      *
-     * The sound stops at once, and each recording writes the audio that arrived, attaches it to
-     * its reply and closes its connection. Stop, an ending with an error and the screen going
-     * away all want exactly that.
+     * Each recording writes the audio that arrived, attaches it to its reply and closes its
+     * connection, so nothing received is lost. Only the screen going away does this: Stop and an
+     * ending with an error leave the recordings running, because the reply they cut short still
+     * has to be attached in full.
      */
-    fun stop() {
-        // The reply in progress is reached through its own reference as well, because a recording
-        // can finish and leave the list while its playback still has audio queued to play.
-        replyInProgress?.cancelPlayback()
+    fun abortRecordings() {
         for (recording in recordings.toList()) recording.abort()
     }
 
@@ -469,8 +472,8 @@ class SonioxTts(
         // it is how the playback learns that the stream has ended.
         private val playbackChunks = Channel<ShortArray>(Channel.UNLIMITED)
 
-        // The playback coroutine, so that interrupt() and an abort can end its wait for audio at
-        // once. Assigned on the playback's thread and read on the main thread.
+        // The playback coroutine, so that a stop or an abort can end its wait for audio at once.
+        // Assigned on the playback's thread and read on the main thread.
         @Volatile var playback: Job? = null
 
         // Set when the playback has to end: by an interrupt, or by the turn ending. It is checked
@@ -557,8 +560,8 @@ class SonioxTts(
     }
 
     /**
-     * One connection to Soniox, open for the duration of one turn, or for as long as the recording
-     * of a reply that was interrupted needs it, and carrying the one stream of that turn.
+     * One connection to Soniox, open for the duration of one turn or, once a reply has taken it,
+     * for as long as that reply's recording needs it, and carrying the one stream of that turn.
      *
      * A connection keeps its own audio channel and its own record of failure. Everything a late
      * callback reports about a connection that was already closed stays on that connection, so
@@ -678,7 +681,7 @@ class SonioxTts(
             return result.getOrNull()
         }
 
-        // Drops the connection at once, for when the owner ends the turn: while a reply is being
+        // Drops the connection at once, for when the screen goes away: while a reply is being
         // spoken, or while the recording of a reply that was interrupted is still running. The
         // waiter, the recording, is woken by it, since receiving from a closed channel throws the
         // exception it was closed with.
