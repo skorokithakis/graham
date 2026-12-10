@@ -4,6 +4,7 @@ import android.content.Context
 import android.media.AudioAttributes
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioTimestamp
 import android.media.AudioTrack
 import android.os.SystemClock
 import android.util.Base64
@@ -58,6 +59,19 @@ private const val AUDIO_TIMEOUT_MESSAGE = "Soniox sent no speech within ten seco
 
 // How long the playback head may stay where it is before the wait for it is given up.
 private const val PLAYBACK_PROGRESS_TIMEOUT_MILLISECONDS = 1_000L
+
+// The wait Android's report of the last speech frame is extended by. Android knows the audio
+// pipeline up to the point where it hands samples to the route, but not the buffering the
+// Bluetooth stack and the headset add after it. A headset that buffers more than Android reports
+// plus this margin loses the end of the last word, which is accepted.
+private const val BLUETOOTH_DRAIN_MARGIN_MILLISECONDS = 200L
+
+// The fixed Bluetooth drain wait this replaced. It is now the cap on the measured wait, and the
+// wait used when the route cannot say when it presents audio.
+private const val MAXIMUM_BLUETOOTH_DRAIN_MILLISECONDS = 1_000L
+
+private const val NANOSECONDS_PER_MILLISECOND = 1_000_000L
+private const val NANOSECONDS_PER_SECOND = 1_000_000_000L
 
 // A message OkHttp refused was refused because the socket is already closing.
 private const val REJECTED_MESSAGE = "Soniox stopped accepting the request"
@@ -247,6 +261,9 @@ class SonioxTts(context: Context) {
                     break
                 }
             }
+            // The loop leaves at the end of the speech or at the stall timeout, and the second
+            // case leaves the observed position short of the last speech frame.
+            val headPassedLastSpeechFrame = previousPosition >= sampleCount
 
             // Bluetooth stacks (A2DP and LE Audio) buffer audio beyond what the audio track has
             // consumed, and stopping the track before those buffers drain cuts off about the
@@ -260,7 +277,33 @@ class SonioxTts(context: Context) {
             )
             val routedDevice = track.routedDevice
             if (routedDevice != null && routedDevice.type in bluetoothOutputTypes) {
-                delay(1000)
+                // If the head wait gave up at its stall timeout, the head is short of the last
+                // speech frame. getTimestamp can then still report the position and time from
+                // before it stopped, and extrapolating from a timestamp that old gives no wait at
+                // all, which would release the track with speech still pending. That case keeps
+                // the fixed second of the fallback.
+                val drainWaitMilliseconds = bluetoothDrainWaitMilliseconds(
+                    track = track,
+                    speechFrameCount = sampleCount,
+                    headPassedLastSpeechFrame = headPassedLastSpeechFrame,
+                )
+                // The deadline is on the monotonic clock and each step waits the time that is
+                // really left, so the scheduler overshoot of one delay does not add up over the
+                // many steps of a long wait. The steps still check for cancellation and stop()
+                // like the head wait above.
+                val drainDeadlineNanoseconds =
+                    System.nanoTime() + drainWaitMilliseconds * NANOSECONDS_PER_MILLISECOND
+                while (true) {
+                    currentCoroutineContext().ensureActive()
+                    if (stopped) return
+                    val remainingNanoseconds = drainDeadlineNanoseconds - System.nanoTime()
+                    if (remainingNanoseconds <= 0) break
+                    val stepMilliseconds = minOf(
+                        (remainingNanoseconds + NANOSECONDS_PER_MILLISECOND - 1) / NANOSECONDS_PER_MILLISECOND,
+                        10L,
+                    )
+                    delay(stepMilliseconds)
+                }
             }
         } finally {
             try {
@@ -275,6 +318,44 @@ class SonioxTts(context: Context) {
             }
         }
         Log.d(TAG, "Playback complete")
+    }
+
+    // How long to wait after the head wait so the Bluetooth pipeline presents the last speech
+    // frame. The timestamp reports one position and the monotonic time at which it is presented
+    // (or committed to be presented), and moving from that position to the end of the speech at
+    // the sample rate gives the time the last frame is presented, to which the margin is added.
+    // The fixed second this replaced is used when the route cannot report a timestamp and when the
+    // head wait gave up stalled: a stalled head can leave the timestamp at an old position and
+    // time, and extrapolating from that would wait no time at all. The query is made once at the
+    // end, as the documentation asks: polling it while writing would be expensive, and the
+    // short-term differences between reports are not meaningful.
+    private fun bluetoothDrainWaitMilliseconds(
+        track: AudioTrack,
+        speechFrameCount: Int,
+        headPassedLastSpeechFrame: Boolean,
+    ): Long {
+        if (!headPassedLastSpeechFrame) {
+            Log.d(TAG, "Bluetooth drain wait: ${MAXIMUM_BLUETOOTH_DRAIN_MILLISECONDS}ms (head stalled)")
+            return MAXIMUM_BLUETOOTH_DRAIN_MILLISECONDS
+        }
+        val timestamp = AudioTimestamp()
+        if (!track.getTimestamp(timestamp)) {
+            Log.d(TAG, "Bluetooth drain wait: ${MAXIMUM_BLUETOOTH_DRAIN_MILLISECONDS}ms (no timestamp)")
+            return MAXIMUM_BLUETOOTH_DRAIN_MILLISECONDS
+        }
+        // AudioTimestamp.nanoTime is on the monotonic clock, which is System.nanoTime(), not the
+        // elapsedRealtime clock the playback head wait above is measured against.
+        val lastSpeechFramePresentationNanoseconds =
+            timestamp.nanoTime +
+                (speechFrameCount - timestamp.framePosition) * NANOSECONDS_PER_SECOND / SAMPLE_RATE
+        val waitNanoseconds =
+            lastSpeechFramePresentationNanoseconds +
+                BLUETOOTH_DRAIN_MARGIN_MILLISECONDS * NANOSECONDS_PER_MILLISECOND -
+                System.nanoTime()
+        val waitMilliseconds = (waitNanoseconds / NANOSECONDS_PER_MILLISECOND)
+            .coerceIn(0L, MAXIMUM_BLUETOOTH_DRAIN_MILLISECONDS)
+        Log.d(TAG, "Bluetooth drain wait: ${waitMilliseconds}ms (timestamp)")
+        return waitMilliseconds
     }
 
     private fun buildAudioTrack(bufferSize: Int): AudioTrack {
