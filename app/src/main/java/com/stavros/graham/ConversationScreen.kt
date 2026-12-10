@@ -170,6 +170,31 @@ fun ConversationScreen(
 
     val sonioxTts = remember { SonioxTts(context) }
 
+    // The view model clears a hangup the reply asked for before the playback is cut, so the reply
+    // ends through the same path as a reply that was heard to the end and the turn goes on to
+    // Listening instead of ending.
+    val interruptSpeaking = {
+        conversationViewModel.interruptSpeaking()
+        sonioxTts.stop()
+    }
+
+    val mediaSessionActive = state != ConversationState.Idle
+    // One session per conversation: an inactive session that is registered can still be the one
+    // Android picks for media keys, which would take the Play button from the music app in Idle.
+    DisposableEffect(mediaSessionActive) {
+        val mediaSession = if (mediaSessionActive) {
+            ConversationMediaSession(
+                context = context,
+                currentState = { conversationViewModel.state.value },
+                onStopConversation = { conversationViewModel.stopConversation() },
+                onInterruptSpeaking = interruptSpeaking,
+            )
+        } else {
+            null
+        }
+        onDispose { mediaSession?.release() }
+    }
+
     DisposableEffect(Unit) {
         // The error tone has to come after the recorder or the reply has stopped and, while the
         // screen is still in Listening, before the end of the turn withdraws Bluetooth call mode,
@@ -364,14 +389,6 @@ fun ConversationScreen(
         messages.lastOrNull { !it.isUser }?.id
     } else {
         null
-    }
-
-    // The view model clears a hangup the reply asked for before the playback is cut, so the reply
-    // ends through the same path as a reply that was heard to the end and the turn goes on to
-    // Listening instead of ending.
-    val interruptSpeaking = {
-        conversationViewModel.interruptSpeaking()
-        sonioxTts.stop()
     }
 
     // The Scaffold in MainActivity already applies innerPadding (top bar + nav bar) to
