@@ -8,6 +8,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.viewModels
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Row
@@ -53,6 +54,11 @@ enum class NavigationDestination(val label: String) {
 }
 
 class MainActivity : ComponentActivity() {
+    // The instance the Symphony screen uses, because viewModel() there is scoped to this activity. A
+    // voice command has to know whether the Symphony loop is running even when its screen is not
+    // the one showing.
+    private val symphonyViewModel: SymphonyViewModel by viewModels()
+
     // Lives in the activity rather than a ViewModel so it is dropped on recreation, which is
     // what makes a single trigger fire once.
     private val voiceCommandPending = mutableStateOf(false)
@@ -68,8 +74,8 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         // A non-null savedInstanceState means recreation (rotation, process death), not a launch,
         // so the intent is only honoured on a genuine launch.
-        if (savedInstanceState == null && intent.action == Intent.ACTION_VOICE_COMMAND) {
-            voiceCommandPending.value = true
+        if (savedInstanceState == null) {
+            handleVoiceCommand(intent.action)
         }
         // The logs hold the audio of the replies the messages keep for replay, and the view model
         // survives a recreation with those messages, so deleting them then would break every
@@ -214,9 +220,18 @@ class MainActivity : ComponentActivity() {
     // launchMode=singleTask delivers a later launch here instead of creating a second activity.
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
-        if (intent.action == Intent.ACTION_VOICE_COMMAND) {
-            voiceCommandPending.value = true
-        }
+        handleVoiceCommand(intent.action)
+    }
+
+    // A voice command during a Symphony run is dropped: it would route away from the Symphony
+    // screen, which disposes it and stops the loop with its foreground service, and the chat turn
+    // it started would then be refused a background service start. The assistant app Middle sent
+    // the one observed, on an earbud press, which is not meant as a chat command while the
+    // hands-free loop is running.
+    private fun handleVoiceCommand(action: String?) {
+        if (action != Intent.ACTION_VOICE_COMMAND) return
+        if (symphonyViewModel.ui.value.state != SymphonyState.Idle) return
+        voiceCommandPending.value = true
     }
 }
 

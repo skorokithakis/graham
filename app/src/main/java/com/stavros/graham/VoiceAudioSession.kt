@@ -1,5 +1,6 @@
 package com.stavros.graham
 
+import android.app.ForegroundServiceStartNotAllowedException
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
@@ -7,8 +8,10 @@ import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import androidx.annotation.RequiresApi
 
 // The output devices whose removal means the sound can only continue on the phone's own speaker.
 // Removals are reported for inputs as well, and only the output side matters here.
@@ -70,6 +73,13 @@ class VoiceAudioSession(
     private val notificationText: String = DEFAULT_NOTIFICATION_TEXT,
     sonioxContext: SonioxContext? = null,
 ) {
+    companion object {
+        // The message a refused service start is reported with. Android names the platform
+        // exception in its own error, which says nothing to the user about why nothing was heard.
+        const val BACKGROUND_SERVICE_REFUSED_MESSAGE =
+            "Android does not allow the microphone to start while the app is in the background"
+    }
+
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private val settings = Settings(context)
 
@@ -157,17 +167,36 @@ class VoiceAudioSession(
      * begins, so that the first Listening can start the microphone from the background, which
      * Android does not allow an app without that service to do. Repeated calls reach the same
      * service, and [enterListening] starts it too.
+     *
+     * Returns false when Android refuses the start, which it does from Android 12 on for a call
+     * made while the app is in the background. The caller turns that into the voice mode's own
+     * error, because without the service the microphone cannot be opened from the background.
      */
-    fun startForegroundService() {
+    fun startForegroundService(): Boolean {
         // Only the first call may start it: a voice mode that starts the service in the foreground
         // and then listens from the background would be refused a second start by Android 12.
-        if (isServiceStarted) return
-        context.startForegroundService(
-            Intent(context, ConversationService::class.java)
-                .putExtra(ConversationService.EXTRA_NOTIFICATION_TEXT, notificationText),
-        )
-        isServiceStarted = true
+        if (isServiceStarted) return true
+        val intent = Intent(context, ConversationService::class.java)
+            .putExtra(ConversationService.EXTRA_NOTIFICATION_TEXT, notificationText)
+        // The exception class exists only from Android 12, so it is only named in a call made there.
+        val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            startServiceOnAndroid12(intent)
+        } else {
+            context.startForegroundService(intent)
+            true
+        }
+        if (started) isServiceStarted = true
+        return started
     }
+
+    @RequiresApi(Build.VERSION_CODES.S)
+    private fun startServiceOnAndroid12(intent: Intent): Boolean =
+        try {
+            context.startForegroundService(intent)
+            true
+        } catch (_: ForegroundServiceStartNotAllowedException) {
+            false
+        }
 
     /**
      * Takes the transient audio focus, so that the session can play into it. Returns false when
@@ -181,7 +210,7 @@ class VoiceAudioSession(
      * call mode, recorder, and the start tone last.
      *
      * Returns false when listening did not start. The failures are reported through [onError], and
-     * a refused audio focus is one of them.
+     * a refused audio focus or a refused service start is one of them.
      */
     suspend fun enterListening(): Boolean {
         val startGeneration = generation
@@ -191,7 +220,12 @@ class VoiceAudioSession(
             onError("The audio is in use by another app")
             return false
         }
-        startForegroundService()
+        // A start from the background is refused from Android 12 on, and the recorder cannot open
+        // the microphone without the service, so the turn ends here as it does for the audio.
+        if (!startForegroundService()) {
+            onError(BACKGROUND_SERVICE_REFUSED_MESSAGE)
+            return false
+        }
         // The order matters for a Bluetooth headset: it switches to call mode when the SCO manager
         // starts and drops sounds played while it is switching, so the start tone comes last, after
         // the mode change and the recorder.

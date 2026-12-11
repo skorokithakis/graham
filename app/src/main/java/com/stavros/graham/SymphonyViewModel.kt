@@ -234,8 +234,15 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
         newSession.attach()
         // Start runs with the screen in front, so the service may be started here. It then stays up
         // through Waiting, which is what lets the microphone be opened from the background later;
-        // the session does not start it a second time.
-        newSession.startForegroundService()
+        // the session does not start it a second time. A refusal still ends the mode through its
+        // usual error path, because a run without the service could not listen from the background.
+        if (!newSession.startForegroundService()) {
+            endWithError(
+                generation,
+                "Error: ${VoiceAudioSession.BACKGROUND_SERVICE_REFUSED_MESSAGE}",
+            )
+            return
+        }
         loopJob = viewModelScope.launch {
             try {
                 newSession.initialize()
