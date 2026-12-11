@@ -98,7 +98,10 @@ class ClipPlayer(
 
     fun shutdown() {
         httpClient.dispatcher.executorService.shutdown()
-        httpClient.connectionPool.evictAll()
+        // Evicting the pool closes the sockets that are still live, and closing a TLS socket writes
+        // a close_notify, which StrictMode forbids on the main thread. The callers stop from there,
+        // so the eviction gets a thread of its own.
+        Thread { httpClient.connectionPool.evictAll() }.start()
     }
 
     /**
