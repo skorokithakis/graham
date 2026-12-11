@@ -2,12 +2,14 @@ package com.stavros.graham
 
 import android.Manifest
 import android.os.Build
+import android.os.SystemClock
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -18,20 +20,32 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
 import com.mikepenz.markdown.m3.Markdown
 import com.mikepenz.markdown.m3.markdownColor
+import kotlinx.coroutines.delay
 
 private const val TAG = "SymphonyScreen"
+
+// The wait is hands-free and can last for minutes, so the line saying when the last answer went out
+// has to age while it is on screen; half a minute is enough for a label that counts minutes.
+private const val RELATIVE_TIME_REFRESH_MILLIS = 30_000L
+
+private const val HINT_TEXT = "Say 'skip' for the next ticket, or 'stop' to end."
 
 /**
  * The screen of Symphony voice mode: the ticket being read and its thread, the state of the loop,
@@ -41,6 +55,17 @@ private const val TAG = "SymphonyScreen"
 fun SymphonyScreen(symphonyViewModel: SymphonyViewModel = viewModel()) {
     val ui by symphonyViewModel.ui.collectAsState()
     val threadState = rememberLazyListState()
+
+    // The mode is a hands-free loop, so the screen stays on for as long as it is running, Waiting
+    // included, because that is where it spends most of its time. The view's flag is cleared when
+    // this screen goes away, so a mode that has ended or a screen the user left cannot hold the
+    // display on.
+    val view = LocalView.current
+    val keepScreenOn = ui.state != SymphonyState.Idle
+    DisposableEffect(view, keepScreenOn) {
+        view.keepScreenOn = keepScreenOn
+        onDispose { view.keepScreenOn = false }
+    }
 
     // The thread opens on the reply being read, which is not always its last item: an `error`
     // comment, or a comment the user posted after the reply, follows it. The scroll stops at the
@@ -86,6 +111,17 @@ fun SymphonyScreen(symphonyViewModel: SymphonyViewModel = viewModel()) {
         ) {
             Text("Symphony", style = MaterialTheme.typography.headlineMedium)
             Text(stateLabel(ui.state), style = MaterialTheme.typography.titleMedium)
+            if (ui.state != SymphonyState.Idle) {
+                Text(
+                    text = HINT_TEXT,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+            }
+            val lastSentAnswer = ui.lastSentAnswer
+            if (ui.state == SymphonyState.Waiting && lastSentAnswer != null) {
+                LastSentLine(lastSentAnswer)
+            }
             val ticketId = ui.ticketId
             if (ticketId != null) {
                 Text(ticketId, style = MaterialTheme.typography.bodyMedium)
@@ -134,6 +170,32 @@ fun SymphonyScreen(symphonyViewModel: SymphonyViewModel = viewModel()) {
 
         HorizontalDivider()
 
+        if (ui.state == SymphonyState.Reading || ui.state == SymphonyState.Listening) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 16.dp, vertical = 12.dp),
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                // Answer now is the headset's Next, so it only exists while the reply is being
+                // read: once the clips have ended there is nothing left to answer early.
+                if (ui.state == SymphonyState.Reading) {
+                    OutlinedButton(
+                        onClick = { symphonyViewModel.answerNow() },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Answer now")
+                    }
+                }
+                OutlinedButton(
+                    onClick = { symphonyViewModel.skipTicket() },
+                    modifier = Modifier.weight(1f),
+                ) {
+                    Text("Skip ticket")
+                }
+            }
+        }
+
         Button(
             onClick = {
                 if (ui.state == SymphonyState.Idle) startVoiceMode() else symphonyViewModel.stop()
@@ -157,6 +219,36 @@ private fun stateLabel(state: SymphonyState): String = when (state) {
     SymphonyState.Listening -> "Listening..."
     SymphonyState.Sending -> "Sending..."
     SymphonyState.Waiting -> "Waiting..."
+}
+
+/**
+ * The waiting line: which ticket the last answer of the run went to, and how long ago. It ticks
+ * while it stays on screen, because a wait of several minutes would otherwise keep saying "just
+ * now".
+ */
+@Composable
+private fun LastSentLine(sentAnswer: SentAnswer) {
+    var nowMillis by remember(sentAnswer) {
+        mutableLongStateOf(SystemClock.elapsedRealtime())
+    }
+    LaunchedEffect(sentAnswer) {
+        while (true) {
+            nowMillis = SystemClock.elapsedRealtime()
+            delay(RELATIVE_TIME_REFRESH_MILLIS)
+        }
+    }
+    Text(
+        text = "Sent to ${sentAnswer.ticketId} · " +
+            agoLabel(nowMillis - sentAnswer.postedAtElapsedMillis),
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+        style = MaterialTheme.typography.bodyMedium,
+    )
+}
+
+// Minutes are the finest step the line shows, so anything under one is "just now".
+private fun agoLabel(elapsedMillis: Long): String {
+    val minutes = elapsedMillis / 60_000L
+    return if (minutes < 1) "just now" else "$minutes min ago"
 }
 
 @Composable

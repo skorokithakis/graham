@@ -1,6 +1,7 @@
 package com.stavros.graham
 
 import android.app.Application
+import android.os.SystemClock
 import android.util.Log
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -65,9 +66,18 @@ data class SymphonyUiState(
     /** The item of [thread] that is being read, which the screen opens on. */
     val readEntryIndex: Int = 0,
     val transcript: String? = null,
+    /**
+     * The last answer posted in this run, which the Waiting screen says went to which ticket. It
+     * describes the run, so Start clears it, and Waiting keeps it because that is the state the
+     * loop sits in after a post.
+     */
+    val lastSentAnswer: SentAnswer? = null,
     val errorMessage: String? = null,
     val rmsLevel: Float = 0f,
 )
+
+/** An answer the loop has posted: the ticket it went to and when, for the Waiting line. */
+data class SentAnswer(val ticketId: String, val postedAtElapsedMillis: Long)
 
 /** One item of a ticket's thread on the screen: who wrote it and its body as Markdown. */
 data class SymphonyThreadEntry(val label: String, val body: String)
@@ -119,9 +129,19 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
     // The clips of the turn being read, so that Next can stop them without stopping the mode.
     private var readingJob: Job? = null
 
+    // The listening turn in progress: enterListening and the wait for its transcript, run as a job
+    // of its own so that Skip can end it before anything else gets to deliver a result or start a
+    // recorder that the user has already skipped.
+    private var listeningJob: Job? = null
+
     // The transcript of the listening turn in progress, completed by the recognizer's result
-    // callback and awaited by the loop.
+    // callback and awaited by [listeningJob]. It belongs to that turn alone, so a result that
+    // arrives after the turn was cancelled resumes nothing.
     private var transcriptSignal: CompletableDeferred<String>? = null
+
+    // Set by Skip while the clips of a reading turn are playing, so that the turn whose clips were
+    // stopped goes back to Find instead of listening. A reading turn resets it.
+    private var skipReading = false
 
     // Tells a callback of an ended run from the live one: a late failure or a headset removal that
     // belonged to a stopped run must not end the mode that took its place.
@@ -217,6 +237,58 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
     }
 
     /**
+     * Answers now from the screen, as the headset's Next button does: the clips stop early, the
+     * reply counts as heard and is marked seen, and the loop carries on to Listening.
+     *
+     * The button is only shown while Reading, and a press after the clips have ended finds nothing
+     * to stop, so the turn carries on unchanged rather than ending twice.
+     */
+    fun answerNow() {
+        if (_ui.value.state != SymphonyState.Reading) return
+        readingJob?.cancel()
+    }
+
+    /**
+     * Skips the current ticket from the screen, with the outcome of a spoken "skip": nothing is
+     * posted and the loop goes back to Find.
+     *
+     * In Reading the clips are stopped and the reply is still marked seen, because Find would
+     * otherwise offer the same unread reply again at once. That only holds while the clips are
+     * still playing: once they have ended, the turn has moved on to its seen marker and a skip has
+     * nothing left to stop, so it does not take the turn away from Listening. In Listening the turn
+     * is claimed before anything else can deliver a result or start a recorder for it, and the
+     * cancelled turn ends the way the spoken word does, with no post.
+     */
+    fun skipTicket() {
+        when (_ui.value.state) {
+            SymphonyState.Reading -> {
+                val playback = readingJob ?: return
+                if (!playback.isActive) return
+                skipReading = true
+                playback.cancel()
+            }
+            SymphonyState.Listening -> {
+                val turn = listeningJob ?: return
+                if (!turn.isActive) return
+                val session = session ?: return
+                // The cancellation is synchronous, so a result that is delivered after this, or one
+                // whose completion is already queued, resumes nothing, and a result that has not
+                // been delivered yet finds no signal. It takes the turn while it is still in the
+                // wait for the headset as well as while it waits for a transcript, and the
+                // cancelled turn stops where it is, so the call mode and the recorder it may have
+                // started are released here rather than by its own unwinding.
+                transcriptSignal = null
+                turn.cancel()
+                session.leaveListening()
+            }
+            SymphonyState.Idle,
+            SymphonyState.Sending,
+            SymphonyState.Waiting,
+            -> Unit
+        }
+    }
+
+    /**
      * Ends the run [generation] with [message] and the error tone.
      *
      * The state is left as it is until the tone has finished, which is what keeps a Bluetooth
@@ -258,6 +330,7 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
         transcriptSignal?.cancel()
         transcriptSignal = null
         readingJob = null
+        listeningJob = null
         _ui.update { it.copy(state = SymphonyState.Idle, rmsLevel = 0f) }
     }
 
@@ -396,8 +469,11 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
     ): Boolean {
         if (!enterReading(session, reply)) return false
         playClips(client, player, reply)
-        // The reply counts as heard once its clip has played to its end, or once Next stopped it.
+        // The reply counts as heard once its clip has played to its end, or once Next or Skip
+        // stopped it, and it is marked seen even when the turn leaves for Find: an unread reply
+        // would be the first one Find offered again.
         client.markSeen(reply.ticketId, reply.commentId)
+        if (skipReading) return true
         listen(session, client, reply.ticketId)
         return true
     }
@@ -414,6 +490,7 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
             endWithError(runGeneration, "Error: The audio is in use by another app")
             return false
         }
+        skipReading = false
         _ui.update {
             it.copy(
                 state = SymphonyState.Reading,
@@ -509,16 +586,24 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
         // Installed before the recorder starts: a result that arrives with the start belongs to this
         // turn, and every result completes this turn's signal rather than whatever turn is current.
         transcriptSignal = signal
-        if (!session.enterListening()) {
-            transcriptSignal = null
-            return
+        coroutineScope {
+            // The turn is a job of its own so that Skip can cancel it synchronously, whether it is
+            // still starting the recorder or already waiting for a transcript. A cancelled turn
+            // posts nothing and leaves the rest of the loop to Find.
+            val turn = launch {
+                if (!session.enterListening()) return@launch
+                handleTranscript(session, client, ticketId, signal.await())
+            }
+            listeningJob = turn
+            try {
+                turn.join()
+            } finally {
+                listeningJob = null
+                // Identified rather than nulled blindly: this turn's signal must not take away the
+                // signal of a turn that a later reading installs.
+                if (transcriptSignal === signal) transcriptSignal = null
+            }
         }
-        val transcript = try {
-            signal.await()
-        } finally {
-            transcriptSignal = null
-        }
-        handleTranscript(session, client, ticketId, transcript)
     }
 
     // The result is delivered from inside the recognizer's own loop, so it is posted to the main
@@ -572,6 +657,16 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
             } finally {
                 waitingToneJob?.cancelAndJoin()
             }
+        }
+        _ui.update {
+            it.copy(
+                lastSentAnswer = SentAnswer(
+                    ticketId = ticketId,
+                    // Elapsed real time rather than the wall clock: the line measures how long the
+                    // wait has been, which a clock change must not make jump.
+                    postedAtElapsedMillis = SystemClock.elapsedRealtime(),
+                ),
+            )
         }
     }
 
