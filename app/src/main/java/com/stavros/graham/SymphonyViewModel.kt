@@ -48,16 +48,31 @@ data class SymphonyUiState(
     val state: SymphonyState = SymphonyState.Idle,
     val ticketId: String? = null,
     val ticketTitle: String? = null,
+    /** The ticket's thread, oldest item first, as it stood when the reply was found. */
+    val thread: List<SymphonyThreadEntry> = emptyList(),
+    /** The item of [thread] that is being read, which the screen opens on. */
+    val readEntryIndex: Int = 0,
     val transcript: String? = null,
     val errorMessage: String? = null,
     val rmsLevel: Float = 0f,
 )
 
-/** One ticket with an unread agent reply to read, and the comment that is read. */
+/** One item of a ticket's thread on the screen: who wrote it and its body as Markdown. */
+data class SymphonyThreadEntry(val label: String, val body: String)
+
+/** One ticket with an unread agent reply to read, the comment that is read, and its thread. */
 private data class PendingReply(
     val ticketId: String,
     val ticketTitle: String,
     val commentId: String,
+    val thread: List<SymphonyThreadEntry>,
+    val readEntryIndex: Int,
+)
+
+/** The thread of a ticket, and the item of it that the reply being read occupies. */
+private data class TicketThread(
+    val entries: List<SymphonyThreadEntry>,
+    val readEntryIndex: Int,
 )
 
 /**
@@ -267,7 +282,18 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
         session: VoiceAudioSession,
         client: SymphonyClient,
     ): PendingReply? {
-        _ui.update { it.copy(state = SymphonyState.Waiting) }
+        // Waiting means no ticket is open: the screen shows the state alone until the next reply,
+        // and an Idle that ends the mode keeps whatever the last turn left there.
+        _ui.update {
+            it.copy(
+                state = SymphonyState.Waiting,
+                ticketId = null,
+                ticketTitle = null,
+                thread = emptyList(),
+                readEntryIndex = 0,
+                transcript = null,
+            )
+        }
         mediaSession?.release()
         mediaSession = null
         val reply = findReply(client)
@@ -288,14 +314,47 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
         for (ticket in client.listTickets()) {
             val detail = client.getTicket(ticket.id)
             val comment = detail.comments.lastOrNull(::isReadableReply) ?: continue
+            val thread = threadOf(detail, comment.id)
             return PendingReply(
                 ticketId = detail.id,
                 ticketTitle = detail.title,
                 commentId = comment.id,
+                thread = thread.entries,
+                readEntryIndex = thread.readEntryIndex,
             )
         }
         return null
     }
+
+    // The thread the screen shows: the ticket's own text, then every comment that belongs to the
+    // conversation. A notice about the workspace or the attachments, and a comment the daemon
+    // ignored, are housekeeping rather than talking. An `error` comment is shown even though it is
+    // never read aloud, because it is part of what happened on the ticket.
+    //
+    // The reply being read is picked by id rather than by position, because the comments that
+    // follow it in the thread are the reason the screen cannot simply open on the last item.
+    private fun threadOf(detail: SymphonyTicketDetail, replyCommentId: String): TicketThread {
+        val entries = mutableListOf(
+            SymphonyThreadEntry(
+                label = "Description",
+                body = stripCalloutMarkers(detail.description),
+            ),
+        )
+        var readEntryIndex = 0
+        detail.comments
+            .filterNot(::isNotice)
+            .forEach { comment ->
+                entries += SymphonyThreadEntry(
+                    label = if (comment.author == "agent") "Agent" else "You",
+                    body = stripCalloutMarkers(comment.body),
+                )
+                if (comment.id == replyCommentId) readEntryIndex = entries.lastIndex
+            }
+        return TicketThread(entries = entries, readEntryIndex = readEntryIndex)
+    }
+
+    private fun isNotice(comment: SymphonyComment): Boolean =
+        comment.kind == "workspace" || comment.kind == "attachments" || comment.kind == "ignored"
 
     // Comments arrive oldest first, so the newest readable reply is the last one that matches.
     private fun isReadableReply(comment: SymphonyComment): Boolean =
@@ -347,6 +406,8 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
                 state = SymphonyState.Reading,
                 ticketId = reply.ticketId,
                 ticketTitle = reply.ticketTitle,
+                thread = reply.thread,
+                readEntryIndex = reply.readEntryIndex,
                 errorMessage = null,
             )
         }
