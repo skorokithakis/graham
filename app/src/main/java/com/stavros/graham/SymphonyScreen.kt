@@ -8,15 +8,13 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
@@ -35,8 +33,6 @@ import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.viewmodel.compose.viewModel
-import com.mikepenz.markdown.m3.Markdown
-import com.mikepenz.markdown.m3.markdownColor
 import kotlinx.coroutines.delay
 
 private const val TAG = "SymphonyScreen"
@@ -48,8 +44,8 @@ private const val RELATIVE_TIME_REFRESH_MILLIS = 30_000L
 private const val HINT_TEXT = "Say 'skip ticket' for the next ticket, or 'stop all tickets' to end."
 
 /**
- * The screen of Symphony voice mode: the ticket being read and its thread, the state of the loop,
- * the last transcript and the error that ended the session.
+ * The screen of Symphony voice mode: the ticket being read and the reply being read, the state of
+ * the loop, the last transcript and the error that ended the session.
  *
  * @param autoStartRequested true when the Conversation screen's Start Symphony button asked for
  * the voice mode to start on this screen and it has not been started for it yet.
@@ -63,7 +59,7 @@ fun SymphonyScreen(
     onAutoStartConsumed: () -> Unit = {},
 ) {
     val ui by symphonyViewModel.ui.collectAsState()
-    val threadState = rememberLazyListState()
+    val replyScrollState = rememberScrollState()
 
     // The mode is a hands-free loop, so the screen stays on for as long as it is running, Waiting
     // included, because that is where it spends most of its time. The view's flag is cleared when
@@ -76,11 +72,11 @@ fun SymphonyScreen(
         onDispose { view.keepScreenOn = false }
     }
 
-    // The thread opens on the reply being read, which is not always its last item: an `error`
-    // comment, or a comment the user posted after the reply, follows it. The scroll stops at the
-    // end of the content, so an item shorter than the screen is shown whole.
-    LaunchedEffect(ui.thread, ui.readEntryIndex) {
-        if (ui.thread.isNotEmpty()) threadState.scrollToItem(ui.readEntryIndex)
+    // Every reply starts at its beginning: a reply left half read, or scrolled down to its end, is
+    // not where the next one should open. The scroll is keyed on the comment, not on the text of
+    // the reply, because two turns can produce the same body and the second still starts at the top.
+    LaunchedEffect(ui.replyCommentId) {
+        replyScrollState.scrollTo(0)
     }
 
     val permissionLauncher = rememberLauncherForActivityResult(
@@ -178,16 +174,23 @@ fun SymphonyScreen(
             }
         }
 
-        LazyColumn(
-            state = threadState,
+        // The reply is the only thing the area shows, and it keeps its full height when there is
+        // none, so the buttons stay where they are while the loop is Waiting.
+        Column(
             modifier = Modifier
                 .weight(1f)
                 .fillMaxWidth()
-                .padding(horizontal = 16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-            contentPadding = PaddingValues(vertical = 8.dp),
+                .verticalScroll(replyScrollState)
+                .padding(horizontal = 16.dp, vertical = 8.dp),
         ) {
-            items(ui.thread) { entry -> ThreadEntry(entry) }
+            val replyBody = ui.replyBody
+            if (replyBody != null) {
+                MarkdownText(
+                    content = replyBody,
+                    textColor = MaterialTheme.colorScheme.onSurface,
+                    modifier = Modifier.fillMaxWidth(),
+                )
+            }
         }
 
         HorizontalDivider()
@@ -271,21 +274,4 @@ private fun LastSentLine(sentAnswer: SentAnswer) {
 private fun agoLabel(elapsedMillis: Long): String {
     val minutes = elapsedMillis / 60_000L
     return if (minutes < 1) "just now" else "$minutes min ago"
-}
-
-@Composable
-private fun ThreadEntry(entry: SymphonyThreadEntry) {
-    Column(modifier = Modifier.fillMaxWidth()) {
-        Text(
-            text = entry.label,
-            color = MaterialTheme.colorScheme.primary,
-            style = MaterialTheme.typography.labelMedium,
-        )
-        // The same renderer as the chat bubbles, over the screen's own background rather than a
-        // bubble's container colour.
-        Markdown(
-            content = entry.body,
-            colors = markdownColor(text = MaterialTheme.colorScheme.onSurface),
-        )
-    }
 }

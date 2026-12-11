@@ -34,8 +34,6 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
-import com.mikepenz.markdown.m3.Markdown
-import com.mikepenz.markdown.m3.markdownColor
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -465,9 +463,9 @@ private fun MessageBubble(
                 .padding(horizontal = 14.dp, vertical = 10.dp),
         ) {
             if (!message.isUser && !message.isItalic) {
-                Markdown(
+                MarkdownText(
                     content = message.text,
-                    colors = markdownColor(text = MaterialTheme.colorScheme.onSecondaryContainer),
+                    textColor = MaterialTheme.colorScheme.onSecondaryContainer,
                 )
             } else {
                 Text(

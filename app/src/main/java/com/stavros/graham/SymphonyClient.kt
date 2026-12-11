@@ -47,8 +47,6 @@ data class SymphonyComment(
 data class SymphonyTicketDetail(
     val id: String,
     val title: String,
-    /** The ticket's own text, as Markdown, before any comment. */
-    val description: String,
     val comments: List<SymphonyComment>,
 )
 
@@ -104,7 +102,6 @@ class SymphonyClient(baseUrl: String, apiToken: String) {
         SymphonyTicketDetail(
             id = ticket.getString("id"),
             title = ticket.getString("title"),
-            description = ticket.getString("description"),
             comments = parseComments(ticket),
         )
     }
