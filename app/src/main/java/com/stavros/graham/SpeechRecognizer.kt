@@ -53,6 +53,8 @@ private val REMOVED_MODEL_DIRECTORIES = listOf(
  * when every queued segment transcribed to blank text and listening continues.
  * @param onError called on the main thread when listening has to stop.
  * @param onRmsChanged called on the main thread with the loudness of the last audio window.
+ * @param sonioxContext what the model is told to expect of the audio, or null when the voice mode
+ * has nothing to add. Every stream this recognizer opens is started with it.
  */
 class SpeechRecognizer(
     private val context: Context,
@@ -61,6 +63,7 @@ class SpeechRecognizer(
     private val onBlankTranscript: suspend () -> Unit,
     private val onError: (String) -> Unit,
     private val onRmsChanged: (Float) -> Unit,
+    private val sonioxContext: SonioxContext? = null,
 ) {
     var preferredInputDevice: AudioDeviceInfo? = null
 
@@ -175,6 +178,7 @@ class SpeechRecognizer(
         val stream = SonioxStream(
             apiKey = credentials.apiKey,
             region = credentials.region,
+            sonioxContext = sonioxContext,
             onFailure = ::onSonioxStreamFailure,
         )
 

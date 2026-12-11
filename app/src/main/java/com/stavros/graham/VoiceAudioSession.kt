@@ -53,6 +53,9 @@ private val HEADSET_OUTPUT_TYPES = setOf(
  * removed, after the call mode request has been withdrawn.
  * @param notificationText what the foreground service's notification says, so that each voice mode
  * can name itself. Chat mode takes the default.
+ * @param sonioxContext what the transcription model is told to expect of the audio, or null when
+ * the voice mode has nothing to add. It is fixed for the session, because the recognizer lives as
+ * long as it does.
  */
 class VoiceAudioSession(
     private val context: Context,
@@ -65,6 +68,7 @@ class VoiceAudioSession(
     private val onAudioFocusLost: () -> Unit,
     private val onHeadsetDisconnected: () -> Unit,
     private val notificationText: String = DEFAULT_NOTIFICATION_TEXT,
+    sonioxContext: SonioxContext? = null,
 ) {
     private val audioManager = context.getSystemService(AudioManager::class.java)
     private val settings = Settings(context)
@@ -97,6 +101,7 @@ class VoiceAudioSession(
         onBlankTranscript = { onBlankTranscript(scoManager.isCallModeConfirmed) },
         onError = onError,
         onRmsChanged = onRmsChanged,
+        sonioxContext = sonioxContext,
     )
 
     // Bumped by every teardown, so that a start that is suspended in the wait for the headset can

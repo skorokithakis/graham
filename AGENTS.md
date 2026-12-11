@@ -29,6 +29,12 @@ ANDROID_USER_HOME=/tmp/opencode/android-user \
 ```
 
 Install missing SDK packages into that SDK with
-`sdkmanager --sdk_root=/tmp/opencode/android-sdk "platforms;android-35" "build-tools;34.0.0"`.
+`ANDROID_USER_HOME=/tmp/opencode/android-user sdkmanager --sdk_root=/tmp/opencode/android-sdk "platforms;android-35" "build-tools;34.0.0"`.
+Without `ANDROID_USER_HOME` `sdkmanager` fails with "IO exception while downloading manifest",
+because it keeps its state in `~/.android`, which is read-only here.
+
+A fresh clone has to run `./download-models.sh` before its first build: the sherpa-onnx AAR and
+the Silero VAD model are downloads and are not in git.
+
 The debug build is signed with the committed `app/debug.keystore`, so every build has the
 same signature and installs over the previous one.

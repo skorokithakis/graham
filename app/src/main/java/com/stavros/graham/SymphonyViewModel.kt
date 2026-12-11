@@ -43,6 +43,18 @@ private const val WAITING_NOTIFICATION_TEXT = "Waiting for replies"
 private const val NOT_CONFIGURED_MESSAGE =
     "Set the Symphony base URL and API token in Settings to use voice mode."
 
+// A listening turn here has one of two answers: a reply to the agent, or one of the commands. A
+// short "stop" over a Bluetooth headset in call mode came back as "Let's start." or as nothing at
+// all, so the model is told to expect the commands. Chat mode has no commands and would only have
+// its transcripts skewed by the same bias. The commands also go in the text rather than in terms,
+// because a spoken command is a common word and Soniox advises against those in terms.
+private val SONIOX_CONTEXT = SonioxContext(
+    general = listOf(
+        "domain" to "voice answers to a coding assistant's questions about software tickets",
+    ),
+    text = "The speaker answers a question about a software ticket, or says one of the one-word commands: stop, skip.",
+)
+
 /** What the Symphony screen renders: the loop's state and the turn it is on. */
 data class SymphonyUiState(
     val state: SymphonyState = SymphonyState.Idle,
@@ -146,6 +158,7 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
             context = context,
             shouldEndOnHeadsetRemoval = { _ui.value.state != SymphonyState.Idle },
             notificationText = WAITING_NOTIFICATION_TEXT,
+            sonioxContext = SONIOX_CONTEXT,
             onSpeechResult = { text, _ -> deliverTranscript(generation, text) },
             onSpeechSegmentEnded = { callModeActive ->
                 if (tonesEnabled) TonePlayer.playStopTone(callModeActive)

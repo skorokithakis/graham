@@ -10,6 +10,7 @@ import okhttp3.WebSocket
 import okhttp3.Response
 import okhttp3.WebSocketListener
 import okio.ByteString.Companion.toByteString
+import org.json.JSONArray
 import org.json.JSONObject
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
@@ -20,8 +21,6 @@ private const val TAG = "SonioxStream"
 // Soniox marks the end of a manual finalization with a final token whose text is this.
 private const val FINALIZATION_MARKER = "<fin>"
 
-private const val START_MESSAGE =
-    """{"model":"stt-rt-v6","audio_format":"pcm_s16le","sample_rate":16000,"num_channels":1,"language_hints":["en"]}"""
 private const val FINALIZE_MESSAGE = """{"type":"finalize"}"""
 
 // The benchmark that chose Soniox measured about 65 ms from the finalize request to the final
@@ -42,6 +41,42 @@ private const val TIMEOUT_MESSAGE =
 class SonioxStreamFailed(message: String) : Exception(message)
 
 /**
+ * What the model is told to expect of the audio before it starts listening, sent once with the
+ * start request of a session.
+ *
+ * Only the two sections that describe a conversation are used: [general] holds a few short facts
+ * about the setting, and [text] a longer description of what the speaker says. `terms` is left
+ * out, because it is for names and unusual words, and Soniox advises against common words there,
+ * which is what a spoken command is.
+ */
+data class SonioxContext(
+    val general: List<Pair<String, String>>,
+    val text: String,
+) {
+    fun toJson(): JSONObject = JSONObject()
+        .put(
+            "general",
+            JSONArray().apply {
+                general.forEach { (key, value) ->
+                    put(JSONObject().put("key", key).put("value", value))
+                }
+            },
+        )
+        .put("text", text)
+}
+
+// Built with JSONObject rather than held as one fixed string, because the context is optional and
+// only some voice modes have one. The model and the audio format are the ones the stream sends.
+private fun startMessage(sonioxContext: SonioxContext?): String = JSONObject()
+    .put("model", "stt-rt-v6")
+    .put("audio_format", "pcm_s16le")
+    .put("sample_rate", 16000)
+    .put("num_channels", 1)
+    .put("language_hints", JSONArray().put("en"))
+    .apply { sonioxContext?.let { put("context", it.toJson()) } }
+    .toString()
+
+/**
  * One Soniox real-time transcription session over a WebSocket. Every audio window has already
  * been streamed by the time speech ends, so asking for the transcript is a single round trip.
  *
@@ -49,6 +84,8 @@ class SonioxStreamFailed(message: String) : Exception(message)
  * that field as deprecated.
  * @param region the Soniox region, already checked by the owner. Any value is accepted here,
  * because the keys of one user may live in different regions.
+ * @param sonioxContext what the model is told to expect of the audio, or null when the voice mode
+ * has nothing to add. It is sent with the start request and holds for the whole session.
  * @param onFailure called once, on an OkHttp thread, when the stream has failed, with the stream
  * that failed, so that the owner can ignore the failure of a stream it has already retired. A
  * failed stream is not recovered: opening a new one is the owner's decision.
@@ -56,6 +93,7 @@ class SonioxStreamFailed(message: String) : Exception(message)
 class SonioxStream(
     apiKey: String,
     region: String,
+    sonioxContext: SonioxContext? = null,
     private val onFailure: (SonioxStream, String) -> Unit,
 ) : WebSocketListener() {
     // The listener callbacks use the socket OkHttp hands them instead of this field, because
@@ -80,7 +118,7 @@ class SonioxStream(
 
         // OkHttp holds messages sent before the handshake has finished and sends them once the
         // socket is open, so the start request does not wait for the connection.
-        if (!webSocket.send(START_MESSAGE)) fail(webSocket, REJECTED_MESSAGE)
+        if (!webSocket.send(startMessage(sonioxContext))) fail(webSocket, REJECTED_MESSAGE)
     }
 
     // Sends one audio window as 16-bit little-endian PCM, the format declared in the start
