@@ -32,9 +32,11 @@ private const val TAG = "SymphonyViewModel"
 // nothing to read, which is where the session spends most of its time.
 private const val POLL_INTERVAL_MILLIS = 3000L
 
-// A clip has this long to make its first sound, from the request that creates it. The daemon
-// answers the speech call before the audio exists, so the creation and the start share the one
-// deadline, and a daemon that stalls at either step is cancelled rather than held.
+// A clip has this long to make its first sound. The title's deadline runs from the request that
+// creates it, while the reply's runs from the moment its playback is due, after the title, because
+// its request is started with the title's. The daemon answers the speech call before the audio
+// exists, so the creation and the start share the one deadline, and a daemon that stalls at either
+// step is cancelled rather than held.
 private const val CLIP_START_TIMEOUT_MILLIS = 20_000L
 
 // The notification names the wait, because that is what the phone shows when the screen is off and
@@ -104,8 +106,8 @@ private data class PendingReply(
  * request and one reply, while this is a queue with an open-ended wait. The audio is the shared
  * [VoiceAudioSession], which owns the order of the focus, call mode, recorder and tones.
  *
- * Everything runs on the main thread except the HTTP calls and the clip download, which their
- * classes move to the IO dispatcher.
+ * Everything runs on the main thread except the HTTP calls and the clip player's network reads,
+ * which their classes move off it.
  */
 class SymphonyViewModel(application: Application) : AndroidViewModel(application) {
     private val context = getApplication<Application>()
@@ -530,10 +532,16 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
         reply: PendingReply,
     ): Unit = coroutineScope {
         val playback = launch {
-            playClip(player) { client.createTitleClip(reply.ticketId) }
-            val replyClip = playClip(player) {
+            // The reply's request goes out with the title's, not after the title has played, so the
+            // daemon synthesises the reply while the title is heard and the two clips follow each
+            // other without the gap a request made at the end of the title left. The daemon keeps
+            // every chunk of a clip, so the request does not care when its audio is played, and the
+            // request is a child of this job, so Next, Skip and Mark done cancel it with the clips.
+            val replyClipRequest = async {
                 client.createReplyClip(reply.ticketId, reply.commentId)
             }
+            playClip(player) { client.createTitleClip(reply.ticketId) }
+            val replyClip = playClip(player) { replyClipRequest.await() }
             // The daemon ends the body early and removes a clip whose synthesis failed, so a
             // player that reached the end of the stream does not prove the reply was heard whole;
             // a failed clip answers 404 and the turn ends before the reply is marked seen.
@@ -550,21 +558,23 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
     }
 
     /**
-     * Creates the clip through [create] and plays it, returning when it has played to its end and
-     * the relative path of the clip.
+     * Asks [clip] for the clip's path and plays it, returning when it has played to its end and the
+     * relative path of the clip.
      *
      * The deadline covers the daemon making the clip as well as the player being prepared and
      * started, so a request that stalls at either step is cancelled, along with the work it
-     * started, and reported as a failure of the turn. A playback that starts and then stops moving
-     * is the player's own stall check, not this deadline.
+     * started, and reported as a failure of the turn. It starts when this function is called, not
+     * with the request, so a clip whose request was already started, as the reply's is with the
+     * title's, is bound from the moment its playback is due. A playback that starts and then stops
+     * moving is the player's own stall check, not this deadline.
      */
     private suspend fun playClip(
         player: ClipPlayer,
-        create: suspend () -> String,
+        clip: suspend () -> String,
     ): String = supervisorScope {
         val prepared = CompletableDeferred<Unit>()
         val playback = async {
-            val clipPath = create()
+            val clipPath = clip()
             player.play(clipPath) { prepared.complete(Unit) }
             clipPath
         }

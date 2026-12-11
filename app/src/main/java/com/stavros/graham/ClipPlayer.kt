@@ -1,31 +1,44 @@
 package com.stavros.graham
 
 import android.content.Context
-import android.media.AudioAttributes
-import android.media.MediaPlayer
-import android.net.Uri
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
-import android.util.Log
+import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.Player
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.okhttp.OkHttpDataSource
+import androidx.media3.exoplayer.DefaultLoadControl
+import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.source.ProgressiveMediaSource
+import androidx.media3.exoplayer.upstream.DefaultLoadErrorHandlingPolicy
+import androidx.media3.exoplayer.upstream.LoadErrorHandlingPolicy
+import kotlinx.coroutines.CancellableContinuation
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import okhttp3.Call
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import java.io.File
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-private const val TAG = "ClipPlayer"
-
 // The clip is produced while it is played, so the connection can be quiet between Soniox's chunks;
-// this is the longest silence a read may see before the clip is taken for dead. The call timeout
-// bounds a whole download, so a daemon that trickles bytes cannot hold it either.
+// this is the longest silence a read may see before the clip is taken for dead. It is a read
+// timeout rather than a call timeout, because a clip of speech takes as long to arrive as it takes
+// to speak, and the progress check below is what bounds the playback.
 private const val REQUEST_TIMEOUT_SECONDS = 30L
+
+// The HEAD that checks a clip is one small exchange with no body to wait for, so it can afford the
+// whole-call budget that the streaming client cannot have.
+private const val CHECK_TIMEOUT_SECONDS = 30L
 
 // A clip that is playing but whose position does not move is a stream that has stalled, whether the
 // daemon stopped producing or the player never rendered. It is the start deadline's length again,
@@ -33,48 +46,77 @@ private const val REQUEST_TIMEOUT_SECONDS = 30L
 private const val PLAYBACK_STALL_TIMEOUT_MILLIS = 20_000L
 private const val PLAYBACK_PROGRESS_INTERVAL_MILLIS = 1_000L
 
-private const val DOWNLOAD_BUFFER_BYTES = 16 * 1024
-private const val CLIP_DIRECTORY = "symphony_clips"
-private const val CLIP_FILE_PREFIX = "clip_"
-private const val CLIP_FILE_SUFFIX = ".mp3"
+// The clips are low-bitrate speech, so this little audio is enough to start one. Waiting for the
+// larger default would only add silence before the first word, and a rebuffer after it is
+// acceptable for speech.
+private const val BUFFER_FOR_PLAYBACK_MILLIS = 500
 
 // The daemon answers 404 for a clip whose synthesis failed and whose entry it removed; anything
 // else that is not a success is an ordinary HTTP failure.
 private const val CLIP_GONE_STATUS = 404
 
 private val CLIP_ATTRIBUTES = AudioAttributes.Builder()
-    .setUsage(AudioAttributes.USAGE_MEDIA)
-    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+    .setUsage(C.USAGE_MEDIA)
+    .setContentType(C.AUDIO_CONTENT_TYPE_SPEECH)
     .build()
 
-/** How a clip reached the player: as the stream the daemon sends, or as a downloaded file. */
-enum class ClipPlayback { Streamed, Downloaded }
+// The default policy retries a failed read after a delay, and for a stream of unknown length and
+// duration a retry starts the load over at byte 0 (ProgressiveMediaPeriod.configureRetry), so a
+// clip whose stream broke would be heard from its first word again instead of failing, and an
+// intermittent failure could keep re-reading it. A clip is never retried: the daemon's clip id
+// stops resolving when its synthesis fails, so a new clip has to be asked for by the caller.
+@OptIn(UnstableApi::class)
+private object NoRetryLoadErrorPolicy : DefaultLoadErrorHandlingPolicy() {
+    override fun getRetryDelayMsFor(
+        loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo,
+    ): Long = C.TIME_UNSET
 
-// The player refused the source before it started playing, which is what the download is the
-// fallback for. A failure after playback has started is not this: the clip itself is broken then,
-// and downloading it again would fail the same way.
-private class ClipStreamRejected(message: String) : Exception(message)
+    override fun getMinimumLoadableRetryCount(dataType: Int): Int = 0
+}
+
+/**
+ * The call that the data source is reading, so that a stopped clip can cancel it.
+ *
+ * OkHttp gives up a body read only when its call is cancelled: interrupting the thread that is
+ * blocked in the read does nothing, and [OkHttpDataSource] closes the response without cancelling
+ * the call. Without this, a clip that Next or the start deadline stopped would keep its request
+ * open until the read timeout, and the daemon would keep producing it.
+ */
+private class CancellingCallFactory(private val client: OkHttpClient) : Call.Factory {
+    @Volatile
+    private var call: Call? = null
+
+    override fun newCall(request: Request): Call =
+        client.newCall(request).also { call = it }
+
+    fun cancel() {
+        call?.cancel()
+    }
+}
 
 /**
  * Plays the speech clips of the Symphony API.
  *
  * The daemon sends a clip as `audio/mpeg` with no `Content-Length` and no `Range` support, while
- * Soniox is still producing it, so the body ends when the connection closes. [play] therefore gives
- * the address to [MediaPlayer] first, which streams it as it arrives, and downloads the whole body
- * into the cache and plays the file only when the player refuses the stream.
+ * Soniox is still producing it, so the body ends when the connection closes. ExoPlayer plays that
+ * as a progressive stream of unknown length: the MP3 extractor reports the clip as unseekable and
+ * without a duration rather than seeking or reading to the end to compute one, so there is nothing
+ * to download first and no fallback for a stream the player refuses.
  *
- * MediaPlayer is not thread-safe and delivers its callbacks to the looper of the thread that created
- * it, so the player is created, driven and released on the main thread. Only the download and the
- * clip check, which are network work, run on OkHttp's threads.
+ * ExoPlayer must be created, driven and released on the thread that owns its looper, so the player
+ * lives on the main thread. The clip is read on the data source's own threads, inside OkHttp.
  *
- * The token reaches the daemon in the Authorization header alone, never in a URL, and nothing here
- * logs a request, a header or a response.
+ * [OkHttpDataSource] sends the clip request over OkHttp so that the bearer token travels in the
+ * Authorization header alone, never in a URL, and redirects are not followed, so a 3xx from the
+ * daemon cannot carry the token to another host. Nothing here logs a request, a header or a
+ * response.
  *
  * @param baseUrl the daemon's base URL, as entered in Settings, with or without a trailing slash.
  * The clips live under `/api/v1` and the speech call answers their absolute path, so the two join
  * without the player knowing the API prefix.
  * @param apiToken the value of `webui.api_token` on the daemon.
  */
+@OptIn(UnstableApi::class)
 class ClipPlayer(
     private val context: Context,
     baseUrl: String,
@@ -84,14 +126,18 @@ class ClipPlayer(
     // daemon; the daemon answers every clip itself.
     private val httpClient = OkHttpClient.Builder()
         .followRedirects(false)
-        .callTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .connectTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .readTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+        .build()
+
+    // The builder copies the dispatcher and the connection pool, so shutting the client above down
+    // covers this one too.
+    private val checkClient = httpClient.newBuilder()
+        .callTimeout(CHECK_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .build()
 
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    // The clip GET is authenticated like every other call of the API. MediaPlayer only gets the
-    // headers; its requests carry no cookies, which is what the overload forbids.
     private val authorization = "Bearer $apiToken"
     private val requestHeaders = mapOf("Authorization" to authorization)
     private val base = baseUrl.trimEnd('/')
@@ -108,41 +154,29 @@ class ClipPlayer(
      * Plays the clip at [clipPath], the relative `url` of a speech call, and returns when it has
      * played to its end.
      *
-     * [onPrepared] is called once the player is ready and has started, which is where the caller's
-     * deadline for the clip's creation and preparation ends. How the playback goes from there is
-     * judged by its progress: a position that does not move for
+     * [onPrepared] is called once the player has enough of the clip buffered to start and has been
+     * told to play it, which is where the caller's deadline for the clip's start ends. How the
+     * playback goes from there is judged by its progress: a position that does not move for
      * [PLAYBACK_STALL_TIMEOUT_MILLIS] fails the clip.
      *
      * A clip that cannot be played at all, and a clip whose stream breaks off, are failures too;
      * there is no retry, because the daemon's clip id stops resolving when its producer fails and a
-     * new clip has to be asked for by the caller.
+     * new clip has to be asked for by the caller. Cancellation cancels the request and releases the
+     * player, which stops the sound.
      */
-    suspend fun play(clipPath: String, onPrepared: () -> Unit): ClipPlayback {
-        val url = clipUrl(clipPath)
-        return try {
-            playSource(onPrepared) { player ->
-                player.setDataSource(context, Uri.parse(url), requestHeaders)
-            }
-            ClipPlayback.Streamed
-        } catch (exception: ClipStreamRejected) {
-            // A player that wants a length or a Range cannot take this stream, and the daemon
-            // offers neither. The entry keeps every chunk, so the download receives the clip from
-            // its first chunk: nothing is lost and nothing is generated twice.
-            Log.i(TAG, "Cannot stream the clip (${exception.message}); downloading it")
-            val directory = File(context.cacheDir, CLIP_DIRECTORY).apply { mkdirs() }
-            // One scope owns the file: the download writes it and the fallback plays it, and the
-            // finally deletes it on every path, including a cancellation at the handoff between
-            // the download's thread and the player's.
-            val file = File.createTempFile(CLIP_FILE_PREFIX, CLIP_FILE_SUFFIX, directory)
+    suspend fun play(clipPath: String, onPrepared: () -> Unit) {
+        withContext(Dispatchers.Main.immediate) {
+            val callFactory = CancellingCallFactory(httpClient)
+            val player = createPlayer(callFactory)
             try {
-                download(url, file)
-                playSource(onPrepared) { player -> player.setDataSource(file.absolutePath) }
-            } catch (failedDownload: ClipStreamRejected) {
-                throw IOException("The clip could not be played: ${failedDownload.message}")
+                player.setMediaItem(MediaItem.fromUri(clipUrl(clipPath)))
+                awaitPlayback(player, onPrepared)
             } finally {
-                file.delete()
+                // Releasing the player interrupts its loader, which does nothing to a thread
+                // blocked in a socket read, so the request is cancelled before the release.
+                callFactory.cancel()
+                player.release()
             }
-            ClipPlayback.Downloaded
         }
     }
 
@@ -154,7 +188,7 @@ class ClipPlayer(
      * address of a removed clip answers 404, so a clip that still answers is complete.
      */
     suspend fun isComplete(clipPath: String): Boolean =
-        httpClient.newCall(
+        checkClient.newCall(
             Request.Builder()
                 .url(clipUrl(clipPath).toHttpUrl())
                 .header("Authorization", authorization)
@@ -169,124 +203,125 @@ class ClipPlayer(
             }
         }
 
-    /**
-     * Plays one source through a new player, returning when it has played to its end.
-     *
-     * A source the player refuses before playing is reported as [ClipStreamRejected], a failure
-     * during playback as an [IOException], and cancellation stops and releases the player.
-     */
-    private suspend fun playSource(onPrepared: () -> Unit, configure: (MediaPlayer) -> Unit): Unit =
-        withContext(Dispatchers.Main.immediate) {
-            val player = MediaPlayer()
-            var released = false
-            fun release() {
-                if (!released) {
-                    released = true
-                    player.release()
-                }
-            }
-            try {
-                player.setAudioAttributes(CLIP_ATTRIBUTES)
-                configure(player)
-                awaitPrepared(player, onPrepared)
-                awaitPlayedToEnd(player)
-            } finally {
-                release()
-            }
-        }
-
-    // The player is prepared asynchronously and started as soon as it is, so the wait for the
-    // daemon's first chunk is a suspension the caller can cancel rather than a blocking prepare().
-    private suspend fun awaitPrepared(player: MediaPlayer, onPrepared: () -> Unit): Unit =
-        suspendCancellableCoroutine { continuation ->
-            player.setOnPreparedListener { prepared ->
-                if (!continuation.isActive) return@setOnPreparedListener
-                prepared.start()
-                onPrepared()
-                if (continuation.isActive) continuation.resume(Unit)
-            }
-            player.setOnErrorListener { _, what, extra ->
-                if (continuation.isActive) {
-                    continuation.resumeWithException(
-                        ClipStreamRejected("the player answered error $what/$extra"),
+    private fun createPlayer(callFactory: Call.Factory): ExoPlayer {
+        // The MP3 extractor needs no flags: the clip's length is unknown, so it reports the stream
+        // as unseekable and without a duration instead of seeking or reading to the end for one.
+        val dataSourceFactory = OkHttpDataSource.Factory(callFactory)
+            .setDefaultRequestProperties(requestHeaders)
+        return ExoPlayer.Builder(context)
+            .setMediaSourceFactory(
+                ProgressiveMediaSource.Factory(dataSourceFactory)
+                    .setLoadErrorHandlingPolicy(NoRetryLoadErrorPolicy),
+            )
+            .setLoadControl(
+                DefaultLoadControl.Builder()
+                    .setBufferDurationsMsForStreaming(
+                        DefaultLoadControl.DEFAULT_MIN_BUFFER_MS,
+                        DefaultLoadControl.DEFAULT_MAX_BUFFER_MS,
+                        BUFFER_FOR_PLAYBACK_MILLIS,
+                        BUFFER_FOR_PLAYBACK_MILLIS,
                     )
-                }
-                true
-            }
-            if (continuation.isActive) {
-                player.prepareAsync()
-            }
-        }
+                    .build(),
+            )
+            // The app takes the transient audio focus itself, so the player must not take it too.
+            .setAudioAttributes(CLIP_ATTRIBUTES, /* handleAudioFocus= */ false)
+            .build()
+    }
 
-    // Watches the playback rather than only its end: a stream the daemon stopped producing, or a
-    // player that started without rendering, never reaches a completion or an error of its own.
-    private suspend fun awaitPlayedToEnd(player: MediaPlayer): Unit =
+    /**
+     * Plays the clip and returns when it has played to its end, calling [onPrepared] once the
+     * player has the buffer to start and has been told to play.
+     *
+     * One listener stays attached from the preparation to the end, so an error or a completion that
+     * the player reports between the start and the end cannot fall between two handlers.
+     */
+    private suspend fun awaitPlayback(player: ExoPlayer, onPrepared: () -> Unit): Unit =
         suspendCancellableCoroutine { continuation ->
-            var lastPosition = player.currentPosition
-            var lastProgressAt = SystemClock.elapsedRealtime()
+            var started = false
+            var lastPosition = 0L
+            var lastProgressAt = 0L
+
+            // The playback is watched rather than only its end: a stream the daemon stopped
+            // producing, or a player that started without rendering, never reaches a completion or
+            // an error of its own. Nothing is watched before the start, whose deadline belongs to
+            // the caller.
             val progressCheck = object : Runnable {
                 override fun run() {
                     if (!continuation.isActive) return
-                    val position = player.currentPosition
-                    val now = SystemClock.elapsedRealtime()
-                    if (position != lastPosition) {
-                        lastPosition = position
-                        lastProgressAt = now
-                    } else if (now - lastProgressAt >= PLAYBACK_STALL_TIMEOUT_MILLIS) {
-                        continuation.resumeWithException(
-                            IOException("Clip playback stalled at ${position}ms"),
-                        )
-                        return
+                    if (started) {
+                        val position = player.currentPosition
+                        val now = SystemClock.elapsedRealtime()
+                        if (position != lastPosition) {
+                            lastPosition = position
+                            lastProgressAt = now
+                        } else if (now - lastProgressAt >= PLAYBACK_STALL_TIMEOUT_MILLIS) {
+                            continuation.resumeWithException(
+                                IOException("Clip playback stalled at ${position}ms"),
+                            )
+                            return
+                        }
                     }
                     mainHandler.postDelayed(this, PLAYBACK_PROGRESS_INTERVAL_MILLIS)
                 }
             }
+
             fun stopWatching() {
                 mainHandler.removeCallbacks(progressCheck)
             }
 
-            player.setOnPreparedListener(null)
-            player.setOnCompletionListener {
-                stopWatching()
-                if (continuation.isActive) continuation.resume(Unit)
-            }
-            player.setOnErrorListener { _, what, extra ->
-                stopWatching()
-                if (continuation.isActive) {
-                    continuation.resumeWithException(
-                        IOException("Clip playback failed: the player answered error $what/$extra"),
-                    )
-                }
-                true
-            }
-            continuation.invokeOnCancellation { stopWatching() }
-            mainHandler.postDelayed(progressCheck, PLAYBACK_PROGRESS_INTERVAL_MILLIS)
-        }
+            val listener = object : Player.Listener {
+                override fun onPlaybackStateChanged(playbackState: Int) {
+                    if (!continuation.isActive) return
+                    when (playbackState) {
+                        Player.STATE_READY -> {
+                            if (started || !player.playWhenReady) return
+                            started = true
+                            lastPosition = player.currentPosition
+                            lastProgressAt = SystemClock.elapsedRealtime()
+                            mainHandler.postDelayed(
+                                progressCheck,
+                                PLAYBACK_PROGRESS_INTERVAL_MILLIS,
+                            )
+                            onPrepared()
+                        }
 
-    // Downloads the whole clip into the file the caller owns: the caller deletes it, on every path,
-    // because the fallback is playback from a file and the ticket's non-goals refuse caching.
-    private suspend fun download(url: String, file: File) {
-        val request = Request.Builder()
-            .url(url.toHttpUrl())
-            .header("Authorization", authorization)
-            .get()
-            .build()
-        httpClient.newCall(request).awaitBody { response ->
-            val body = response.body ?: throw IOException("The clip answer has no body")
-            if (!response.isSuccessful) {
-                throw IOException(symphonyErrorMessage(response.code, body.string()))
-            }
-            body.byteStream().use { input ->
-                file.outputStream().use { output ->
-                    val buffer = ByteArray(DOWNLOAD_BUFFER_BYTES)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read == -1) break
-                        output.write(buffer, 0, read)
+                        Player.STATE_ENDED -> {
+                            stopWatching()
+                            resumeAfterEvent(continuation)
+                        }
                     }
                 }
+
+                override fun onPlayerError(error: PlaybackException) {
+                    stopWatching()
+                    failAfterEvent(continuation, playbackFailure(error))
+                }
             }
+            player.addListener(listener)
+            continuation.invokeOnCancellation { stopWatching() }
+            player.prepare()
+            player.play()
         }
+
+    // Resumed on a later turn of the main queue rather than inside the player's own event dispatch,
+    // because the code that follows the resume releases the player.
+    private fun resumeAfterEvent(continuation: CancellableContinuation<Unit>) {
+        mainHandler.post {
+            if (continuation.isActive) continuation.resume(Unit)
+        }
+    }
+
+    private fun failAfterEvent(continuation: CancellableContinuation<Unit>, failure: IOException) {
+        mainHandler.post {
+            if (continuation.isActive) continuation.resumeWithException(failure)
+        }
+    }
+
+    // A PlaybackException's own message is often null, so the code name carries the reason.
+    private fun playbackFailure(error: PlaybackException): IOException {
+        val detail = error.message
+        val suffix = if (detail == null) "" else ": $detail"
+        return IOException("Clip playback failed: ${error.errorCodeName}$suffix")
     }
 
     private fun clipUrl(clipPath: String): String =

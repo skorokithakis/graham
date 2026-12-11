@@ -225,9 +225,9 @@ class SymphonyClient(baseUrl: String, apiToken: String) {
 
 // OkHttp's synchronous execute() cannot be interrupted by coroutine cancellation, so every call is
 // enqueued and cancelled with its coroutine. The body is consumed inside that cancellable section
-// rather than after it: a clip's body only arrives while the daemon produces it, so a read can
-// block for a long time, and a cancellation has to reach the socket instead of waiting for the read
-// timeout. The player downloads its fallback clip through the same function.
+// rather than after it: a request can wait a long time for the daemon to answer, so a cancellation
+// has to reach the socket instead of waiting for the read timeout. The clip player's completion
+// check goes through the same function.
 internal suspend fun <T> Call.awaitBody(consume: (Response) -> T): T {
     val result = CompletableDeferred<T>()
     enqueue(object : Callback {
