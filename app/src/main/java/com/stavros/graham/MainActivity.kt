@@ -57,6 +57,12 @@ class MainActivity : ComponentActivity() {
     // what makes a single trigger fire once.
     private val voiceCommandPending = mutableStateOf(false)
 
+    // Set by the Conversation screen's Start Symphony button. The Symphony screen consumes it and
+    // starts its voice mode, because that mode has to run on its own screen: leaving that screen
+    // stops it. Every other way of changing the destination clears it, so a later visit does not
+    // start from a request that navigation has already taken the screen away from.
+    private val symphonyStartPending = mutableStateOf(false)
+
     @OptIn(ExperimentalMaterial3Api::class)
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -80,12 +86,14 @@ class MainActivity : ComponentActivity() {
                     val conversationViewModel: ConversationViewModel = viewModel()
                     val conversationState by conversationViewModel.state.collectAsState()
                     val voiceCommandRequested by voiceCommandPending
+                    val symphonyStartRequested by symphonyStartPending
 
                     // The trigger may arrive while another destination is showing. ConversationScreen
                     // only exists on the Conversation destination and is what consumes the trigger,
                     // so route there first.
                     LaunchedEffect(voiceCommandRequested) {
                         if (voiceCommandRequested) {
+                            symphonyStartPending.value = false
                             currentDestination = NavigationDestination.Conversation
                         }
                     }
@@ -107,6 +115,7 @@ class MainActivity : ComponentActivity() {
                     // mirroring the old back-from-Settings behavior.
                     if (currentDestination != NavigationDestination.Conversation) {
                         BackHandler {
+                            symphonyStartPending.value = false
                             currentDestination = NavigationDestination.Conversation
                         }
                     }
@@ -123,6 +132,7 @@ class MainActivity : ComponentActivity() {
                                             if (destination != NavigationDestination.Conversation) {
                                                 conversationViewModel.stopConversation()
                                             }
+                                            symphonyStartPending.value = false
                                             currentDestination = destination
                                             scope.launch { drawerState.close() }
                                         },
@@ -175,8 +185,15 @@ class MainActivity : ComponentActivity() {
                                         conversationViewModel = conversationViewModel,
                                         autoStartRequested = voiceCommandRequested,
                                         onAutoStartConsumed = { voiceCommandPending.value = false },
+                                        onStartSymphony = {
+                                            symphonyStartPending.value = true
+                                            currentDestination = NavigationDestination.Symphony
+                                        },
                                     )
-                                    NavigationDestination.Symphony -> SymphonyScreen()
+                                    NavigationDestination.Symphony -> SymphonyScreen(
+                                        autoStartRequested = symphonyStartRequested,
+                                        onAutoStartConsumed = { symphonyStartPending.value = false },
+                                    )
                                     NavigationDestination.Settings -> SettingsScreen(
                                         onSave = {
                                             conversationViewModel.reloadSettings()

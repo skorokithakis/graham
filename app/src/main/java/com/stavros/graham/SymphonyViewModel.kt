@@ -44,16 +44,19 @@ private const val WAITING_NOTIFICATION_TEXT = "Waiting for replies"
 private const val NOT_CONFIGURED_MESSAGE =
     "Set the Symphony base URL and API token in Settings to use voice mode."
 
-// A listening turn here has one of two answers: a reply to the agent, or one of the commands. A
-// short "stop" over a Bluetooth headset in call mode came back as "Let's start." or as nothing at
-// all, so the model is told to expect the commands. Chat mode has no commands and would only have
-// its transcripts skewed by the same bias. The commands also go in the text rather than in terms,
-// because a spoken command is a common word and Soniox advises against those in terms.
+// A listening turn here has one of two answers: a reply to the agent, or one of the commands. The
+// commands are phrases rather than single words, because a short spoken "stop" over a Bluetooth
+// headset in call mode came back as "Let's start." or as nothing at all. The model is told to
+// expect them because they are not part of what an answer to a ticket looks like. Chat mode has no
+// commands and would only have its transcripts skewed by the same bias. The commands also go in
+// the text rather than in terms, because they are made of ordinary words and Soniox advises
+// against those in terms.
 private val SONIOX_CONTEXT = SonioxContext(
     general = listOf(
         "domain" to "voice answers to a coding assistant's questions about software tickets",
     ),
-    text = "The speaker answers a question about a software ticket, or says one of the one-word commands: stop, skip.",
+    text = "The speaker answers a question about a software ticket, or says one of the commands: " +
+        "skip ticket, stop all tickets.",
 )
 
 /** What the Symphony screen renders: the loop's state and the turn it is on. */
@@ -249,15 +252,15 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
     }
 
     /**
-     * Skips the current ticket from the screen, with the outcome of a spoken "skip": nothing is
-     * posted and the loop goes back to Find.
+     * Skips the current ticket from the screen, with the outcome of a spoken "skip ticket": nothing
+     * is posted and the loop goes back to Find.
      *
      * In Reading the clips are stopped and the reply is still marked seen, because Find would
      * otherwise offer the same unread reply again at once. That only holds while the clips are
      * still playing: once they have ended, the turn has moved on to its seen marker and a skip has
      * nothing left to stop, so it does not take the turn away from Listening. In Listening the turn
      * is claimed before anything else can deliver a result or start a recorder for it, and the
-     * cancelled turn ends the way the spoken word does, with no post.
+     * cancelled turn ends the way the spoken phrase does, with no post.
      */
     fun skipTicket() {
         when (_ui.value.state) {
@@ -630,11 +633,11 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
         session.leaveListening()
         val answer = transcript.trim()
         _ui.update { it.copy(transcript = answer, rmsLevel = 0f) }
-        // A spoken word is judged without its case, punctuation or spacing, so "Skip." reaches
-        // the same place as "skip".
+        // A spoken phrase is judged without its case, punctuation or spacing, so "Skip ticket!"
+        // reaches the same place as "skip ticket".
         when (answer.lowercase().filter { character -> character.isLetterOrDigit() }) {
-            "skip" -> Unit
-            "stop" -> stop()
+            "skipticket" -> Unit
+            "stopalltickets" -> stop()
             else -> postAnswer(client, ticketId, answer)
         }
     }

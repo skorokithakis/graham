@@ -45,14 +45,23 @@ private const val TAG = "SymphonyScreen"
 // has to age while it is on screen; half a minute is enough for a label that counts minutes.
 private const val RELATIVE_TIME_REFRESH_MILLIS = 30_000L
 
-private const val HINT_TEXT = "Say 'skip' for the next ticket, or 'stop' to end."
+private const val HINT_TEXT = "Say 'skip ticket' for the next ticket, or 'stop all tickets' to end."
 
 /**
  * The screen of Symphony voice mode: the ticket being read and its thread, the state of the loop,
  * the last transcript and the error that ended the session.
+ *
+ * @param autoStartRequested true when the Conversation screen's Start Symphony button asked for
+ * the voice mode to start on this screen and it has not been started for it yet.
+ * @param onAutoStartConsumed called by this screen as soon as the request has been handled,
+ * whether or not the mode was started, so the trigger fires exactly once.
  */
 @Composable
-fun SymphonyScreen(symphonyViewModel: SymphonyViewModel = viewModel()) {
+fun SymphonyScreen(
+    symphonyViewModel: SymphonyViewModel = viewModel(),
+    autoStartRequested: Boolean = false,
+    onAutoStartConsumed: () -> Unit = {},
+) {
     val ui by symphonyViewModel.ui.collectAsState()
     val threadState = rememberLazyListState()
 
@@ -94,6 +103,19 @@ fun SymphonyScreen(symphonyViewModel: SymphonyViewModel = viewModel()) {
             }
         }.toTypedArray()
         permissionLauncher.launch(permissions)
+    }
+
+    // The Start Symphony button on the Conversation screen routes here and asks this screen to
+    // start the mode, because leaving this screen stops it, so the mode has to be started while the
+    // screen is showing. The request goes through the same permission request as the Start button.
+    // It is consumed before the state check, because a mode that is already running must not be
+    // restarted later (e.g. after rotation) from a trigger that was already handled.
+    LaunchedEffect(autoStartRequested) {
+        if (!autoStartRequested) return@LaunchedEffect
+        onAutoStartConsumed()
+        if (ui.state == SymphonyState.Idle) {
+            startVoiceMode()
+        }
     }
 
     // Leaving the screen ends the voice mode, the way leaving a chat conversation ends it: the

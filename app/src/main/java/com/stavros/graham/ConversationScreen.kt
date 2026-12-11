@@ -15,8 +15,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -95,12 +95,15 @@ private val PauseIcon: ImageVector = ImageVector.Builder(
  * ACTION_VOICE_COMMAND and the conversation has not been started for it yet.
  * @param onAutoStartConsumed called by this screen as soon as the request has been handled,
  * whether or not a conversation was started, so the trigger fires exactly once.
+ * @param onStartSymphony called by the Start Symphony button in Idle; the activity routes to the
+ * Symphony destination and asks that screen to start its voice mode.
  */
 @Composable
 fun ConversationScreen(
     conversationViewModel: ConversationViewModel = viewModel(),
     autoStartRequested: Boolean = false,
     onAutoStartConsumed: () -> Unit = {},
+    onStartSymphony: () -> Unit = {},
 ) {
     val state by conversationViewModel.state.collectAsState()
     val messages by conversationViewModel.messages.collectAsState()
@@ -379,23 +382,33 @@ fun ConversationScreen(
             modifier = Modifier
                 .fillMaxWidth()
                 .padding(horizontal = 16.dp, vertical = 12.dp),
-            horizontalArrangement = Arrangement.Center,
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             if (state == ConversationState.Idle) {
                 Button(
                     onClick = startConversation,
                     modifier = Modifier
-                        .fillMaxWidth()
-                        .height(56.dp),
+                        .weight(1f)
+                        .heightIn(min = 56.dp),
                 ) {
                     Text("Start", style = MaterialTheme.typography.titleMedium)
+                }
+                // Symphony runs on its own screen, because leaving that screen ends it, so this
+                // button only asks the activity to route there and start the mode from there.
+                Button(
+                    onClick = onStartSymphony,
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 56.dp),
+                ) {
+                    Text("Start Symphony", style = MaterialTheme.typography.titleMedium)
                 }
             } else {
                 Button(
                     onClick = { conversationViewModel.stopConversation() },
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(56.dp),
+                        .heightIn(min = 56.dp),
                 ) {
                     Text("Stop", style = MaterialTheme.typography.titleMedium)
                 }
