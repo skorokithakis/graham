@@ -41,7 +41,9 @@ private const val TAG = "SymphonyScreen"
 // has to age while it is on screen; half a minute is enough for a label that counts minutes.
 private const val RELATIVE_TIME_REFRESH_MILLIS = 30_000L
 
-private const val HINT_TEXT = "Say 'skip ticket' for the next ticket, or 'stop all tickets' to end."
+private const val HINT_TEXT =
+    "Say 'skip this ticket' to move on, 'mark this ticket as done' when it is finished, " +
+        "or 'stop all tickets' to end."
 
 /**
  * The screen of Symphony voice mode: the ticket being read and the reply being read, the state of
@@ -195,28 +197,45 @@ fun SymphonyScreen(
 
         HorizontalDivider()
 
-        if (ui.state == SymphonyState.Reading || ui.state == SymphonyState.Listening) {
-            Row(
+        // The two ticket buttons carry the ticket they show, so a press that lands after the loop
+        // has moved on to another ticket cannot act on the one that took its place.
+        val turnTicketId = ui.ticketId
+        if (
+            turnTicketId != null &&
+            (ui.state == SymphonyState.Reading || ui.state == SymphonyState.Listening)
+        ) {
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 16.dp, vertical = 12.dp),
-                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 // Answer now is the headset's Next, so it only exists while the reply is being
                 // read: once the clips have ended there is nothing left to answer early.
                 if (ui.state == SymphonyState.Reading) {
                     OutlinedButton(
                         onClick = { symphonyViewModel.answerNow() },
-                        modifier = Modifier.weight(1f),
+                        modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text("Answer now")
                     }
                 }
-                OutlinedButton(
-                    onClick = { symphonyViewModel.skipTicket() },
-                    modifier = Modifier.weight(1f),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp),
                 ) {
-                    Text("Skip ticket")
+                    OutlinedButton(
+                        onClick = { symphonyViewModel.skipTicket(turnTicketId) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Skip ticket")
+                    }
+                    OutlinedButton(
+                        onClick = { symphonyViewModel.markDone(turnTicketId) },
+                        modifier = Modifier.weight(1f),
+                    ) {
+                        Text("Mark done")
+                    }
                 }
             }
         }

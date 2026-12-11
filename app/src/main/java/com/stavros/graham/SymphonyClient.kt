@@ -143,6 +143,18 @@ class SymphonyClient(baseUrl: String, apiToken: String) {
         Unit
     }
 
+    /**
+     * Moves the ticket on with the `done` action, which changes the ticket's own state rather than
+     * writing a comment.
+     */
+    suspend fun markDone(ticketId: String): Unit = withContext(Dispatchers.IO) {
+        post(
+            apiUrl("tickets", ticketId, "actions"),
+            JSONObject().put("action", "done").toString(),
+        )
+        Unit
+    }
+
     // The key makes a repeated send of the same answer return the first comment instead of posting
     // a second one, even when the ticket has moved on in the meantime.
     suspend fun postComment(ticketId: String, body: String, idempotencyKey: String): Unit =

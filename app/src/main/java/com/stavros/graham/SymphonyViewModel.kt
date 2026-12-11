@@ -56,7 +56,7 @@ private val SONIOX_CONTEXT = SonioxContext(
         "domain" to "voice answers to a coding assistant's questions about software tickets",
     ),
     text = "The speaker answers a question about a software ticket, or says one of the commands: " +
-        "skip ticket, stop all tickets.",
+        "skip this ticket, mark this ticket as done, stop all tickets.",
 )
 
 /** What the Symphony screen renders: the loop's state and the turn it is on. */
@@ -84,6 +84,9 @@ data class SymphonyUiState(
 
 /** An answer the loop has posted: the ticket it went to and when, for the Waiting line. */
 data class SentAnswer(val ticketId: String, val postedAtElapsedMillis: Long)
+
+/** What a press of Skip or Mark done asked of the turn it landed on. */
+private enum class TurnOutcome { Skip, Done }
 
 /** One ticket with an unread agent reply to read, the comment that is read, and its body. */
 private data class PendingReply(
@@ -135,9 +138,11 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
     // arrives after the turn was cancelled resumes nothing.
     private var transcriptSignal: CompletableDeferred<String>? = null
 
-    // Set by Skip while the clips of a reading turn are playing, so that the turn whose clips were
-    // stopped goes back to Find instead of listening. A reading turn resets it.
-    private var skipReading = false
+    // What Skip or Mark done asked of the turn that was open when the press landed, so that the
+    // turn itself, not the button, carries it out: Skip sends the turn back to Find instead of
+    // listening, and Done also has the turn post the ticket's done action. One value for both,
+    // because a turn takes only the first of the two presses. A reading turn resets it.
+    private var turnOutcome: TurnOutcome? = null
 
     // Tells a callback of an ended run from the live one: a late failure or a headset removal that
     // belonged to a stopped run must not end the mode that took its place.
@@ -245,34 +250,68 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
     }
 
     /**
-     * Skips the current ticket from the screen, with the outcome of a spoken "skip ticket": nothing
-     * is posted and the loop goes back to Find.
+     * Skips the current ticket from the screen, with the outcome of a spoken "skip this ticket":
+     * nothing is posted and the loop goes back to Find.
      *
-     * In Reading the clips are stopped and the reply is still marked seen, because Find would
-     * otherwise offer the same unread reply again at once. That only holds while the clips are
-     * still playing: once they have ended, the turn has moved on to its seen marker and a skip has
-     * nothing left to stop, so it does not take the turn away from Listening. In Listening the turn
+     * [ticketId] is the ticket the button showed, and a press for a ticket the loop has since moved
+     * on from does nothing. In Reading the clips are stopped and the reply is still marked seen,
+     * because Find would otherwise offer the same unread reply again at once. In Listening the turn
      * is claimed before anything else can deliver a result or start a recorder for it, and the
      * cancelled turn ends the way the spoken phrase does, with no post.
      */
-    fun skipTicket() {
+    fun skipTicket(ticketId: String) {
+        claimTurn(ticketId, TurnOutcome.Skip)
+    }
+
+    /**
+     * Marks the current ticket done from the screen, with the outcome of a spoken "mark this ticket
+     * as done": the ticket's state is moved on by an action and no comment is written, and the loop
+     * goes back to Find once the daemon has answered.
+     *
+     * [ticketId] is the ticket the button showed, and a press for a ticket the loop has since moved
+     * on from does nothing. In Reading the clips are stopped and the reply is still marked seen, as
+     * a skip does. In Listening the turn is claimed, as a skip claims it. The request is then made
+     * by the turn, not here: [turnOutcome] is what the reading step checks after the clips have
+     * stopped and after its listening is cancelled, so the loop owns the request and the next turn
+     * cannot begin before it has been answered.
+     */
+    fun markDone(ticketId: String) {
+        claimTurn(ticketId, TurnOutcome.Done)
+    }
+
+    /**
+     * Claims the turn the screen is on for [outcome], so that the turn carries it out and the loop
+     * starts its next turn only once it has been carried out.
+     *
+     * A press carries the ticket its button showed, so one that lands after the loop has moved on
+     * to another ticket does nothing; a turn also takes only the first of Skip and Mark done, which
+     * is why a claim on a turn that already has an outcome does nothing. The outcome is set before
+     * the clips or the listening turn are cancelled, so the turn that observes its own cancellation
+     * always finds it. A reading turn whose clips have already ended, or a listening turn that is
+     * already gone, has nothing left to claim and is left alone.
+     *
+     * The listening cancellation is synchronous, so a result that is delivered after this, or one
+     * whose completion is already queued, resumes nothing, and a result that has not been delivered
+     * yet finds no signal. It takes the turn while it is still in the wait for the headset as well
+     * as while it waits for a transcript, and the cancelled turn stops where it is, so the call
+     * mode and the recorder it may have started are released here rather than by its own
+     * unwinding.
+     */
+    private fun claimTurn(ticketId: String, outcome: TurnOutcome) {
+        if (_ui.value.ticketId != ticketId) return
+        if (turnOutcome != null) return
         when (_ui.value.state) {
             SymphonyState.Reading -> {
                 val playback = readingJob ?: return
                 if (!playback.isActive) return
-                skipReading = true
+                turnOutcome = outcome
                 playback.cancel()
             }
             SymphonyState.Listening -> {
                 val turn = listeningJob ?: return
                 if (!turn.isActive) return
                 val session = session ?: return
-                // The cancellation is synchronous, so a result that is delivered after this, or one
-                // whose completion is already queued, resumes nothing, and a result that has not
-                // been delivered yet finds no signal. It takes the turn while it is still in the
-                // wait for the headset as well as while it waits for a transcript, and the
-                // cancelled turn stops where it is, so the call mode and the recorder it may have
-                // started are released here rather than by its own unwinding.
+                turnOutcome = outcome
                 transcriptSignal = null
                 turn.cancel()
                 session.leaveListening()
@@ -434,12 +473,19 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
     ): Boolean {
         if (!enterReading(session, reply)) return false
         playClips(client, player, reply)
-        // The reply counts as heard once its clip has played to its end, or once Next or Skip
-        // stopped it, and it is marked seen even when the turn leaves for Find: an unread reply
-        // would be the first one Find offered again.
+        // The reply counts as heard once its clip has played to its end, or once Next, Skip or Mark
+        // done stopped it, and it is marked seen even when the turn leaves for Find: an unread
+        // reply would be the first one Find offered again.
         client.markSeen(reply.ticketId, reply.commentId)
-        if (skipReading) return true
-        listen(session, client, reply.ticketId)
+        // The outcome a press left on the turn takes it away from Listening, whether the press
+        // landed while the clips played or while the turn waited for a transcript. The done request
+        // is made here rather than by the button, so the turn that owns the ticket posts it and the
+        // loop cannot start the next turn before the done has been answered.
+        if (turnOutcome == null) listen(session, client, reply.ticketId)
+        if (turnOutcome == TurnOutcome.Done) {
+            turnOutcome = null
+            markTicketDone(client, reply.ticketId)
+        }
         return true
     }
 
@@ -455,7 +501,7 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
             endWithError(runGeneration, "Error: The audio is in use by another app")
             return false
         }
-        skipReading = false
+        turnOutcome = null
         _ui.update {
             it.copy(
                 state = SymphonyState.Reading,
@@ -552,9 +598,9 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
         // turn, and every result completes this turn's signal rather than whatever turn is current.
         transcriptSignal = signal
         coroutineScope {
-            // The turn is a job of its own so that Skip can cancel it synchronously, whether it is
-            // still starting the recorder or already waiting for a transcript. A cancelled turn
-            // posts nothing and leaves the rest of the loop to Find.
+            // The turn is a job of its own so that Skip or Mark done can cancel it synchronously,
+            // whether it is still starting the recorder or already waiting for a transcript. A
+            // cancelled turn posts nothing and leaves the rest of the loop to Find.
             val turn = launch {
                 if (!session.enterListening()) return@launch
                 handleTranscript(session, client, ticketId, signal.await())
@@ -595,33 +641,33 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
         session.leaveListening()
         val answer = transcript.trim()
         _ui.update { it.copy(transcript = answer, rmsLevel = 0f) }
-        // A spoken phrase is judged without its case, punctuation or spacing, so "Skip ticket!"
-        // reaches the same place as "skip ticket".
+        // A spoken phrase is judged without its case, punctuation or spacing, so "Skip this
+        // ticket!" reaches the same place as "skip this ticket".
         when (answer.lowercase().filter { character -> character.isLetterOrDigit() }) {
-            "skipticket" -> Unit
+            "skipthisticket" -> Unit
+            // The request runs inside the turn, which is on the loop's own coroutine, so nothing
+            // has to be cancelled and the loop goes to Find once the ticket is done.
+            "markthisticketasdone" -> markTicketDone(client, ticketId)
             "stopalltickets" -> stop()
             else -> postAnswer(client, ticketId, answer)
         }
     }
 
+    // The done action moves the ticket's state, so nothing is written as a comment; the reply the
+    // turn stopped for has already been marked seen by then.
+    private suspend fun markTicketDone(client: SymphonyClient, ticketId: String) {
+        sendWithWaitingTone { client.markDone(ticketId) }
+    }
+
     private suspend fun postAnswer(client: SymphonyClient, ticketId: String, answer: String) {
-        _ui.update { it.copy(state = SymphonyState.Sending) }
-        // The waiting tone says the answer is on its way, as it does for a chat request. It is
-        // cancelled and joined before anything else can sound, so the next turn's start tone or an
-        // error tone does not wait for it and cannot overlap it.
-        coroutineScope {
-            val waitingToneJob = if (tonesEnabled) launch { TonePlayer.playWaitingTone() } else null
-            try {
-                client.postComment(
-                    ticketId = ticketId,
-                    body = answer,
-                    // A fresh key per answer: nothing retries a given answer, so the key only has
-                    // to be unique.
-                    idempotencyKey = UUID.randomUUID().toString(),
-                )
-            } finally {
-                waitingToneJob?.cancelAndJoin()
-            }
+        sendWithWaitingTone {
+            client.postComment(
+                ticketId = ticketId,
+                body = answer,
+                // A fresh key per answer: nothing retries a given answer, so the key only has to
+                // be unique.
+                idempotencyKey = UUID.randomUUID().toString(),
+            )
         }
         _ui.update {
             it.copy(
@@ -632,6 +678,25 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
                     postedAtElapsedMillis = SystemClock.elapsedRealtime(),
                 ),
             )
+        }
+    }
+
+    /**
+     * Puts the screen in Sending and runs [request] under the waiting tone, which says the request
+     * is on its way.
+     *
+     * The tone is cancelled and joined before anything else can sound, so the next turn's start
+     * tone or an error tone does not wait for it and cannot overlap it.
+     */
+    private suspend fun sendWithWaitingTone(request: suspend () -> Unit) {
+        _ui.update { it.copy(state = SymphonyState.Sending) }
+        coroutineScope {
+            val waitingToneJob = if (tonesEnabled) launch { TonePlayer.playWaitingTone() } else null
+            try {
+                request()
+            } finally {
+                waitingToneJob?.cancelAndJoin()
+            }
         }
     }
 
