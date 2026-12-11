@@ -6,6 +6,7 @@ import android.os.SystemClock
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -25,6 +26,7 @@ import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -176,8 +178,10 @@ fun SymphonyScreen(
             }
         }
 
-        // The reply is the only thing the area shows, and it keeps its full height when there is
-        // none, so the buttons stay where they are while the loop is Waiting.
+        // The reply is the only thing the area shows while a turn is under way, and it keeps its
+        // full height when there is none, so the buttons stay where they are while the loop is
+        // Waiting. Waiting is where the list of tickets in Needs Input goes instead: a tap starts a
+        // turn on that ticket without waiting for the next poll.
         Column(
             modifier = Modifier
                 .weight(1f)
@@ -185,13 +189,36 @@ fun SymphonyScreen(
                 .verticalScroll(replyScrollState)
                 .padding(horizontal = 16.dp, vertical = 8.dp),
         ) {
-            val replyBody = ui.replyBody
-            if (replyBody != null) {
-                MarkdownText(
-                    content = replyBody,
-                    textColor = MaterialTheme.colorScheme.onSurface,
-                    modifier = Modifier.fillMaxWidth(),
-                )
+            if (ui.state == SymphonyState.Waiting) {
+                for (ticket in ui.tickets) {
+                    // Keyed on the ticket, so a poll that rearranges the list while a touch is in
+                    // flight cannot leave the touch on a row that has become another ticket.
+                    key(ticket.id) {
+                        Column(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clickable { symphonyViewModel.pickTicket(ticket.id) }
+                                .padding(vertical = 10.dp),
+                        ) {
+                            Text(ticket.id, style = MaterialTheme.typography.bodyMedium)
+                            Text(
+                                text = ticket.title,
+                                maxLines = 2,
+                                overflow = TextOverflow.Ellipsis,
+                                style = MaterialTheme.typography.bodyMedium,
+                            )
+                        }
+                    }
+                }
+            } else {
+                val replyBody = ui.replyBody
+                if (replyBody != null) {
+                    MarkdownText(
+                        content = replyBody,
+                        textColor = MaterialTheme.colorScheme.onSurface,
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                }
             }
         }
 

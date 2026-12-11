@@ -12,9 +12,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -23,6 +23,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.IOException
 import java.util.UUID
 
@@ -80,6 +81,11 @@ data class SymphonyUiState(
      * loop sits in after a post.
      */
     val lastSentAnswer: SentAnswer? = null,
+    /**
+     * The tickets in Needs Input, newest first, as the last poll returned them. The Waiting screen
+     * lists them, so the loop keeps the whole list here even though Find reads only the unread ones.
+     */
+    val tickets: List<SymphonyTicket> = emptyList(),
     val errorMessage: String? = null,
     val rmsLevel: Float = 0f,
 )
@@ -90,12 +96,16 @@ data class SentAnswer(val ticketId: String, val postedAtElapsedMillis: Long)
 /** What a press of Skip or Mark done asked of the turn it landed on. */
 private enum class TurnOutcome { Skip, Done }
 
-/** One ticket with an unread agent reply to read, the comment that is read, and its body. */
-private data class PendingReply(
+/**
+ * One ticket the loop is turning on: its title and, when it has a reply to read, the comment that
+ * is read and its body. A tapped ticket whose newest agent comment is an error, or that has none,
+ * has no reply, and only its title is played.
+ */
+private data class PendingTurn(
     val ticketId: String,
     val ticketTitle: String,
-    val commentId: String,
-    val replyBody: String,
+    val commentId: String? = null,
+    val replyBody: String? = null,
 )
 
 /**
@@ -140,6 +150,11 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
     // arrives after the turn was cancelled resumes nothing.
     private var transcriptSignal: CompletableDeferred<String>? = null
 
+    // The ticket a tap on the Waiting list picked, which the loop turns on next. The channel is
+    // conflated, so the slot holds at most one id and a later tap replaces an earlier one, and the
+    // loop waits on it between polls, so a tap starts its turn without waiting out the interval.
+    private val pickedTickets = Channel<String>(Channel.CONFLATED)
+
     // What Skip or Mark done asked of the turn that was open when the press landed, so that the
     // turn itself, not the button, carries it out: Skip sends the turn back to Find instead of
     // listening, and Done also has the turn post the ticket's done action. One value for both,
@@ -174,6 +189,8 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
         val generation = runGeneration
         hasWaitedForReply = false
         isWaitingForAudio = false
+        // A tap from a run that has ended must not turn a ticket on in this one.
+        pickedTickets.tryReceive()
 
         val newClient = SymphonyClient(baseUrl, apiToken)
         val newPlayer = ClipPlayer(context, baseUrl, apiToken)
@@ -282,6 +299,19 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
     }
 
     /**
+     * Asks the loop to run one turn on [ticketId] now, as a tap of the Waiting list does.
+     *
+     * A tap outside Waiting does nothing, because the list is only on screen there and a turn is
+     * already under way otherwise. The slot holds one ticket, so a later tap replaces a pick that
+     * has not been taken yet. It also wakes the wait between polls, so a tapped turn starts at
+     * once instead of at the next poll.
+     */
+    fun pickTicket(ticketId: String) {
+        if (_ui.value.state != SymphonyState.Waiting) return
+        pickedTickets.trySend(ticketId)
+    }
+
+    /**
      * Claims the turn the screen is on for [outcome], so that the turn carries it out and the loop
      * starts its next turn only once it has been carried out.
      *
@@ -376,35 +406,69 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
         client: SymphonyClient,
         player: ClipPlayer,
     ) {
+        var picked: String? = null
         while (true) {
             // A turn can end the mode from inside the loop (Stop), and a cancelled loop must not
             // begin another turn.
             currentCoroutineContext().ensureActive()
-            val reply = findOrWait(session, client)
-            if (reply == null) {
-                delay(POLL_INTERVAL_MILLIS)
+            if (picked == null) picked = takePick()
+            // A pick is dropped when the last poll no longer lists its ticket, e.g. one left over
+            // from a double tap after the ticket was marked done.
+            picked = picked?.takeIf { ticketId -> _ui.value.tickets.any { it.id == ticketId } }
+            if (picked != null) {
+                val started = readPicked(session, client, player, picked)
+                picked = null
+                // The pick is gone whether or not the turn played: a tapped turn whose clips could
+                // not take the audio is not retried, and the loop waits for its next poll.
+                if (!started) picked = waitForPick()
                 continue
             }
-            if (!read(session, client, player, reply)) {
-                // The reply could not be started because the audio is busy; the next poll tries
-                // again with whatever the queue holds by then.
-                delay(POLL_INTERVAL_MILLIS)
-            }
+            val reply = findOrWait(session, client)
+            // A tap takes priority over a reply the poll found: it is the ticket the user asked
+            // for, and the reply stays unread for a later poll.
+            picked = takePick()
+            if (picked != null) continue
+            if (reply != null && read(session, client, player, reply)) continue
+            picked = waitForPick()
         }
     }
+
+    /**
+     * The ticket a tap left for the loop, or null when none is waiting.
+     *
+     * A pick is only taken while the screen is Waiting, because that is where a tap can land. One
+     * that arrived during another picked turn's detail fetch stays in the channel for the poll
+     * after that turn, which puts the screen back in Waiting before the turn starts.
+     */
+    private fun takePick(): String? =
+        if (_ui.value.state == SymphonyState.Waiting) {
+            pickedTickets.tryReceive().getOrNull()
+        } else {
+            null
+        }
+
+    /**
+     * Waits for the next poll, or less when a tap arrives, and returns the ticket it picked.
+     *
+     * The interval is where a session spends most of its time, and a tap that had to wait it out
+     * would leave the user wondering whether the tap landed.
+     */
+    private suspend fun waitForPick(): String? =
+        withTimeoutOrNull(POLL_INTERVAL_MILLIS) { pickedTickets.receive() }
 
     /**
      * Looks for a reply to read, and returns null when the queue has none.
      *
      * The state is Waiting while the queue is asked, because waiting for a reply is what the loop
-     * does and the media session belongs to the music app then. The audio focus is let go only when
-     * there is nothing to read, so a queue with another ticket does not hand the audio to the music
-     * app and take it back between two turns.
+     * does and the media session belongs to the music app then. Every poll also puts the whole
+     * Needs Input list in [SymphonyUiState.tickets], because the Waiting screen lists it. The audio
+     * focus is let go only when there is nothing to read, so a queue with another ticket does not
+     * hand the audio to the music app and take it back between two turns.
      */
     private suspend fun findOrWait(
         session: VoiceAudioSession,
         client: SymphonyClient,
-    ): PendingReply? {
+    ): PendingTurn? {
         // Waiting means no ticket is open: the screen shows the state alone until the next reply,
         // and an Idle that ends the mode keeps whatever the last turn left there.
         _ui.update {
@@ -419,7 +483,9 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
         }
         mediaSession?.release()
         mediaSession = null
-        val reply = findReply(client)
+        val tickets = client.listTickets()
+        _ui.update { it.copy(tickets = tickets) }
+        val reply = findReply(client, tickets)
         if (reply == null) {
             hasWaitedForReply = true
             if (!isWaitingForAudio) {
@@ -433,11 +499,17 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
         return reply
     }
 
-    private suspend fun findReply(client: SymphonyClient): PendingReply? {
-        for (ticket in client.listTickets()) {
+    private suspend fun findReply(
+        client: SymphonyClient,
+        tickets: List<SymphonyTicket>,
+    ): PendingTurn? {
+        for (ticket in tickets) {
+            if (!ticket.unread) continue
             val detail = client.getTicket(ticket.id)
-            val comment = detail.comments.lastOrNull(::isReadableReply) ?: continue
-            return PendingReply(
+            val comment = detail.comments
+                .lastOrNull { it.unread && isReadableReply(it) }
+                ?: continue
+            return PendingTurn(
                 ticketId = detail.id,
                 ticketTitle = detail.title,
                 commentId = comment.id,
@@ -448,55 +520,120 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
         return null
     }
 
-    // Comments arrive oldest first, so the newest readable reply is the last one that matches.
+    /**
+     * The reply a picked ticket re-hears: its newest agent comment that closes a turn, when that
+     * comment is one Find could have read.
+     *
+     * A notice such as `workspace`, `attachments` or `ignored` can follow the reply and does not
+     * close a turn, so it is skipped in favour of the reply before it. A ticket whose newest
+     * turn-ending comment is an `error` has nothing to read even when an older reply is still
+     * there; reading the title alone is better than reading a reply the agent has already moved
+     * past.
+     */
+    private fun newestReadableReply(comments: List<SymphonyComment>): SymphonyComment? =
+        comments
+            .lastOrNull { it.author == "agent" && endsTurn(it.kind) }
+            ?.takeIf(::isReadableReply)
+
+    // A reply is readable when it is an agent comment with a body and a turn-ending kind, other
+    // than an error. Comments arrive oldest first, so the newest one that matches is the last.
     private fun isReadableReply(comment: SymphonyComment): Boolean =
         comment.author == "agent" &&
-            comment.unread &&
             comment.body.isNotBlank() &&
-            endsTurn(comment.kind)
+            endsTurn(comment.kind) &&
+            !isError(comment.kind)
 
     // A turn ends with `final` (with or without a model suffix), a `context: ... tokens` label,
-    // `cleanup`, `qa` or `restart`. `error` ends a turn too, but an error comment is not read
-    // aloud, so its ticket has nothing to read and is skipped.
+    // `cleanup`, `qa`, `restart` or `error`. Every other kind is a notice that can follow a reply,
+    // such as `workspace`, `attachments` or `ignored`, and says nothing about the queue.
     private fun endsTurn(kind: String?): Boolean = when {
         kind == null -> false
-        kind.startsWith("error") -> false
         kind.startsWith("final") -> true
         kind.startsWith("context") -> true
+        kind.startsWith("error") -> true
         else -> kind == "cleanup" || kind == "qa" || kind == "restart"
     }
+
+    // An error comment ends a turn, but it is never read aloud.
+    private fun isError(kind: String?): Boolean = kind?.startsWith("error") == true
 
     // Returns false when the reply could not be started and the loop should keep waiting.
     private suspend fun read(
         session: VoiceAudioSession,
         client: SymphonyClient,
         player: ClipPlayer,
-        reply: PendingReply,
+        turn: PendingTurn,
+        // A tapped turn stays in Waiting and drops its pick when the audio is busy, even on the
+        // first turn after Start; a reply that Find found only ends the mode there.
+        waitWhenAudioIsBusy: Boolean = false,
     ): Boolean {
-        if (!enterReading(session, reply)) return false
-        playClips(client, player, reply)
+        if (!enterReading(session, turn, waitWhenAudioIsBusy)) return false
+        playClips(client, player, turn)
         // The reply counts as heard once its clip has played to its end, or once Next, Skip or Mark
         // done stopped it, and it is marked seen even when the turn leaves for Find: an unread
-        // reply would be the first one Find offered again.
-        client.markSeen(reply.ticketId, reply.commentId)
+        // reply would be the first one Find offered again. A tapped ticket with no reply has nothing
+        // to mark; its title clip being heard says nothing about the ticket's comments.
+        val commentId = turn.commentId
+        if (commentId != null) client.markSeen(turn.ticketId, commentId)
         // The outcome a press left on the turn takes it away from Listening, whether the press
         // landed while the clips played or while the turn waited for a transcript. The done request
         // is made here rather than by the button, so the turn that owns the ticket posts it and the
         // loop cannot start the next turn before the done has been answered.
-        if (turnOutcome == null) listen(session, client, reply.ticketId)
+        if (turnOutcome == null) listen(session, client, turn.ticketId)
         if (turnOutcome == TurnOutcome.Done) {
             turnOutcome = null
-            markTicketDone(client, reply.ticketId)
+            markTicketDone(client, turn.ticketId)
         }
         return true
     }
 
-    private fun enterReading(session: VoiceAudioSession, reply: PendingReply): Boolean {
+    /**
+     * Runs a turn on [ticketId] as a tap of the Waiting list asks: the ticket's newest turn-ending
+     * agent comment is read even when it has already been seen, and the turn then listens as any
+     * turn does.
+     *
+     * A ticket whose newest turn-ending comment is an error, or that has none, plays its title
+     * alone and listens, and nothing is marked seen because nothing was read. The fetch happens
+     * while the screen still says Waiting, so a tap during it is accepted and becomes the next
+     * turn.
+     */
+    private suspend fun readPicked(
+        session: VoiceAudioSession,
+        client: SymphonyClient,
+        player: ClipPlayer,
+        ticketId: String,
+    ): Boolean {
+        val ticket = client.getTicket(ticketId)
+        val comment = newestReadableReply(ticket.comments)
+        val started = read(
+            session = session,
+            client = client,
+            player = player,
+            turn = PendingTurn(
+                ticketId = ticket.id,
+                ticketTitle = ticket.title,
+                commentId = comment?.id,
+                replyBody = comment?.let { stripCalloutMarkers(it.body) },
+            ),
+            waitWhenAudioIsBusy = true,
+        )
+        // A tap that could not take the audio leaves the loop waiting, so a reply the next poll
+        // finds is not mistaken for the first one after Start and does not end the mode.
+        if (!started) hasWaitedForReply = true
+        return started
+    }
+
+    private fun enterReading(
+        session: VoiceAudioSession,
+        turn: PendingTurn,
+        waitWhenAudioIsBusy: Boolean,
+    ): Boolean {
         // The clips are media, so the focus is taken without asking for Bluetooth call mode.
         if (!session.requestAudioFocus()) {
-            if (hasWaitedForReply) {
-                // A reply arrived while waiting and another app has the audio, a phone call above
-                // all. The next poll tries again; that is not a failure of the voice mode.
+            if (waitWhenAudioIsBusy || hasWaitedForReply) {
+                // A reply arrived while waiting, or a tapped ticket was asked for, and another app
+                // has the audio, a phone call above all. The next poll tries again; that is not a
+                // failure of the voice mode.
                 Log.i(TAG, "Audio focus is taken; waiting for the next poll")
                 return false
             }
@@ -504,13 +641,16 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
             return false
         }
         turnOutcome = null
+        // The session is leaving the waiting state for a turn, so a later poll of an empty queue
+        // must withdraw call mode and give the audio focus back again.
+        isWaitingForAudio = false
         _ui.update {
             it.copy(
                 state = SymphonyState.Reading,
-                ticketId = reply.ticketId,
-                ticketTitle = reply.ticketTitle,
-                replyBody = reply.replyBody,
-                replyCommentId = reply.commentId,
+                ticketId = turn.ticketId,
+                ticketTitle = turn.ticketTitle,
+                replyBody = turn.replyBody,
+                replyCommentId = turn.commentId,
                 errorMessage = null,
             )
         }
@@ -523,13 +663,14 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
         return true
     }
 
-    // Plays the title clip and then the reply clip, and checks that the reply's clip is whole.
+    // Plays the title clip and then the reply clip, and checks that the reply's clip is whole. A
+    // turn without a reply, from a ticket tapped in the Waiting list, plays the title alone.
     // The clips and the check run in a child job so that Next can stop them without stopping the
     // mode: a cancelled child only ends the reading, and a reply that Next stopped counts as heard.
     private suspend fun playClips(
         client: SymphonyClient,
         player: ClipPlayer,
-        reply: PendingReply,
+        turn: PendingTurn,
     ): Unit = coroutineScope {
         val playback = launch {
             // The reply's request goes out with the title's, not after the title has played, so the
@@ -537,15 +678,18 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
             // other without the gap a request made at the end of the title left. The daemon keeps
             // every chunk of a clip, so the request does not care when its audio is played, and the
             // request is a child of this job, so Next, Skip and Mark done cancel it with the clips.
-            val replyClipRequest = async {
-                client.createReplyClip(reply.ticketId, reply.commentId)
+            val commentId = turn.commentId
+            val replyClipRequest = commentId?.let { id ->
+                async { client.createReplyClip(turn.ticketId, id) }
             }
-            playClip(player) { client.createTitleClip(reply.ticketId) }
-            val replyClip = playClip(player) { replyClipRequest.await() }
+            playClip(player) { client.createTitleClip(turn.ticketId) }
+            val replyClip = replyClipRequest?.let { request ->
+                playClip(player) { request.await() }
+            }
             // The daemon ends the body early and removes a clip whose synthesis failed, so a
             // player that reached the end of the stream does not prove the reply was heard whole;
             // a failed clip answers 404 and the turn ends before the reply is marked seen.
-            if (!player.isComplete(replyClip)) {
+            if (replyClip != null && !player.isComplete(replyClip)) {
                 throw IOException("The reply's clip ended before it was complete")
             }
         }

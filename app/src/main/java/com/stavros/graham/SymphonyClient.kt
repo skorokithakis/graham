@@ -30,7 +30,12 @@ private const val REQUEST_TIMEOUT_SECONDS = 30L
 private val API_PATH_SEGMENTS = listOf("api", "v1")
 
 /** One ticket of the list endpoint, in the order the server returns them, newest first. */
-data class SymphonyTicket(val id: String, val title: String)
+data class SymphonyTicket(
+    val id: String,
+    val title: String,
+    /** True while the ticket holds an agent reply that has not been read yet. */
+    val unread: Boolean,
+)
 
 /** One comment of a ticket, oldest first, as the detail endpoint returns them. */
 data class SymphonyComment(
@@ -83,17 +88,25 @@ class SymphonyClient(baseUrl: String, apiToken: String) {
         Thread { httpClient.connectionPool.evictAll() }.start()
     }
 
-    /** The tickets the agent is waiting on, newest first, as the voice loop wants them. */
+    /**
+     * Every ticket the agent is waiting on, newest first, with the unread flag of each.
+     *
+     * The list carries the flag itself, so one request serves both the Waiting screen and Find,
+     * which filters the unread tickets out of the same list rather than asking the server again.
+     */
     suspend fun listTickets(): List<SymphonyTicket> = withContext(Dispatchers.IO) {
         val url = apiUrl("tickets")
             .newBuilder()
             .addQueryParameter("state", "Needs Input")
-            .addQueryParameter("unread", "true")
             .build()
         val tickets = JSONObject(get(url)).getJSONArray("tickets")
         (0 until tickets.length()).map { index ->
             val ticket = tickets.getJSONObject(index)
-            SymphonyTicket(id = ticket.getString("id"), title = ticket.getString("title"))
+            SymphonyTicket(
+                id = ticket.getString("id"),
+                title = ticket.getString("title"),
+                unread = ticket.getBoolean("unread"),
+            )
         }
     }
 
