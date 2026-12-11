@@ -18,6 +18,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
@@ -27,9 +28,11 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.runtime.withFrameMillis
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.text.style.TextOverflow
@@ -154,13 +157,25 @@ fun SymphonyScreen(
                     style = MaterialTheme.typography.bodyMedium,
                 )
             }
-            if (ui.transcript != null) {
+            if (ui.transcript != null && ui.state != SymphonyState.Confirming) {
                 Text(
                     text = "Last transcript: ${ui.transcript}",
                     maxLines = 3,
                     overflow = TextOverflow.Ellipsis,
                     style = MaterialTheme.typography.bodyMedium,
                 )
+            }
+            // The answer on its way out is the thing to look at while the hold runs, so it takes
+            // the place of the "last transcript" line and is shown larger.
+            val confirmStart = ui.confirmStartElapsedMillis
+            if (ui.state == SymphonyState.Confirming && confirmStart != null) {
+                Text(
+                    text = ui.transcript.orEmpty(),
+                    maxLines = 4,
+                    overflow = TextOverflow.Ellipsis,
+                    style = MaterialTheme.typography.titleMedium,
+                )
+                AnswerHoldBar(startElapsedMillis = confirmStart)
             }
             if (ui.errorMessage != null) {
                 // The header is not weighted, so a long title, transcript or error would push the
@@ -229,7 +244,9 @@ fun SymphonyScreen(
         val turnTicketId = ui.ticketId
         if (
             turnTicketId != null &&
-            (ui.state == SymphonyState.Reading || ui.state == SymphonyState.Listening)
+            (ui.state == SymphonyState.Reading ||
+                ui.state == SymphonyState.Listening ||
+                ui.state == SymphonyState.Confirming)
         ) {
             Column(
                 modifier = Modifier
@@ -245,6 +262,18 @@ fun SymphonyScreen(
                         modifier = Modifier.fillMaxWidth(),
                     ) {
                         Text("Answer now")
+                    }
+                }
+                // Cancel takes the place Answer now has while the reply is read, and it carries the
+                // hold it was shown for, as the ticket buttons carry their ticket, so a press that
+                // lands after that hold has ended cannot cancel a later one.
+                val confirmStart = ui.confirmStartElapsedMillis
+                if (ui.state == SymphonyState.Confirming && confirmStart != null) {
+                    OutlinedButton(
+                        onClick = { symphonyViewModel.cancelConfirming(confirmStart) },
+                        modifier = Modifier.fillMaxWidth(),
+                    ) {
+                        Text("Cancel")
                     }
                 }
                 Row(
@@ -288,8 +317,38 @@ private fun stateLabel(state: SymphonyState): String = when (state) {
     SymphonyState.Idle -> "Idle"
     SymphonyState.Reading -> "Reading..."
     SymphonyState.Listening -> "Listening..."
+    SymphonyState.Confirming -> "Confirming..."
     SymphonyState.Sending -> "Sending..."
     SymphonyState.Waiting -> "Waiting..."
+}
+
+/**
+ * The bar that drains while a recognised answer is held, so the time left to cancel is visible at a
+ * glance.
+ *
+ * The fraction is recomputed from the moment the hold began on every frame rather than animated
+ * with a tween: a tween follows the system animator duration scale, so with animations off or
+ * slowed the bar would disagree with the fixed deadline the view model holds for. Driving it from
+ * the start time also means a recomposition, or a rotation that brings the screen back mid-hold,
+ * shows the bar where it should be instead of starting it over.
+ */
+@Composable
+private fun AnswerHoldBar(startElapsedMillis: Long) {
+    var progress by remember(startElapsedMillis) { mutableFloatStateOf(1f) }
+    LaunchedEffect(startElapsedMillis) {
+        while (true) {
+            val remainingMillis =
+                ANSWER_HOLD_MILLIS - (SystemClock.elapsedRealtime() - startElapsedMillis)
+            progress = (remainingMillis.toFloat() / ANSWER_HOLD_MILLIS.toFloat())
+                .coerceIn(0f, 1f)
+            if (progress <= 0f) break
+            withFrameMillis { }
+        }
+    }
+    LinearProgressIndicator(
+        progress = { progress },
+        modifier = Modifier.fillMaxWidth(),
+    )
 }
 
 /**

@@ -11,6 +11,12 @@ enum class SymphonyState {
     Idle,
     Reading,
     Listening,
+    Confirming,
     Sending,
     Waiting,
 }
+
+// How long a recognised answer is held before it is sent, so that a misrecognised one can still be
+// cancelled. It is a constant rather than a setting because the hold is a moment to catch a
+// mistake, not a preference, and the screen draws its countdown from the same value.
+const val ANSWER_HOLD_MILLIS = 3000L
