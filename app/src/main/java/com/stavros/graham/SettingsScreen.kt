@@ -24,6 +24,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 
@@ -39,6 +40,8 @@ fun SettingsScreen(onSave: () -> Unit) {
     var sonioxApiKey by remember { mutableStateOf(settings.sonioxApiKey) }
     var sonioxRegion by remember { mutableStateOf(settings.sonioxRegion) }
     var sonioxVoice by remember { mutableStateOf(settings.sonioxVoice) }
+    var symphonyBaseUrl by remember { mutableStateOf(settings.symphonyBaseUrl) }
+    var symphonyApiToken by remember { mutableStateOf(settings.symphonyApiToken) }
 
     Column(
         modifier = Modifier
@@ -69,6 +72,25 @@ fun SettingsScreen(onSave: () -> Unit) {
             label = { Text("Body template") },
             modifier = Modifier.fillMaxWidth(),
             minLines = 3,
+        )
+
+        OutlinedTextField(
+            value = symphonyBaseUrl,
+            onValueChange = { symphonyBaseUrl = it },
+            label = { Text("Symphony base URL") },
+            supportingText = { Text("The daemon's address; the app adds /api/v1") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+        )
+
+        OutlinedTextField(
+            value = symphonyApiToken,
+            onValueChange = { symphonyApiToken = it },
+            label = { Text("Symphony API token") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            // The token can act as the user on the daemon and must not sit readable on screen.
+            visualTransformation = PasswordVisualTransformation(),
         )
 
         OutlinedTextField(
@@ -131,6 +153,8 @@ fun SettingsScreen(onSave: () -> Unit) {
                 settings.sonioxApiKey = sonioxApiKey
                 settings.sonioxRegion = sonioxRegion
                 settings.sonioxVoice = sonioxVoice
+                settings.symphonyBaseUrl = symphonyBaseUrl
+                settings.symphonyApiToken = symphonyApiToken
                 onSave()
             },
             enabled = serverUrl.isNotEmpty() && bodyTemplate.isNotEmpty(),

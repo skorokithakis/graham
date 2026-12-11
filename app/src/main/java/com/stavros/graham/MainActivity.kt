@@ -46,6 +46,7 @@ import kotlinx.coroutines.launch
 
 enum class NavigationDestination(val label: String) {
     Conversation("Conversation"),
+    Symphony("Symphony"),
     Settings("Settings"),
     About("About"),
     ModelStatus("Model status"),
@@ -175,6 +176,7 @@ class MainActivity : ComponentActivity() {
                                         autoStartRequested = voiceCommandRequested,
                                         onAutoStartConsumed = { voiceCommandPending.value = false },
                                     )
+                                    NavigationDestination.Symphony -> SymphonyScreen()
                                     NavigationDestination.Settings -> SettingsScreen(
                                         onSave = {
                                             conversationViewModel.reloadSettings()

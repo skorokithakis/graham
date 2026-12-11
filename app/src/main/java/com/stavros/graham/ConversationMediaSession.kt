@@ -33,15 +33,15 @@ private val PLAYING_PLAYBACK_STATE = PlaybackState.Builder()
  * this app is registered at all. While it exists it reports PLAYING, which is what makes the system
  * send media keys here rather than to the music app.
  *
- * @param currentState read at the moment a button is handled, since the conversation moves on and
- * a session is never kept around to be told about it.
+ * @param canInterrupt read at the moment a button is handled, since a voice mode moves on and a
+ * session is never kept around to be told about it.
  * @param onStopConversation same as the Stop button; a Previous button is mapped here because the
  * user's car has no Play/Pause button.
  * @param onInterruptSpeaking same as the pause button of the reply being spoken.
  */
 class ConversationMediaSession(
     context: Context,
-    private val currentState: () -> ConversationState,
+    private val canInterrupt: () -> Boolean,
     private val onStopConversation: () -> Unit,
     private val onInterruptSpeaking: () -> Unit,
 ) {
@@ -82,8 +82,8 @@ class ConversationMediaSession(
 
         override fun onSkipToNext() {
             // Next is the pause button of the reply being spoken, so outside Speaking there is no
-            // reply to interrupt.
-            if (currentState() == ConversationState.Speaking) onInterruptSpeaking()
+            // reply to interrupt. A voice mode that reads clips says which state that is.
+            if (canInterrupt()) onInterruptSpeaking()
         }
     }
 

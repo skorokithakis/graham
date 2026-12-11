@@ -4,14 +4,7 @@ import android.Manifest
 import android.media.MediaPlayer
 import android.os.Build
 import com.stavros.graham.stripMarkdown
-import android.content.Intent
 import android.media.AudioAttributes
-import android.media.AudioDeviceCallback
-import android.media.AudioDeviceInfo
-import android.media.AudioFocusRequest
-import android.media.AudioManager
-import android.os.Handler
-import android.os.Looper
 import android.util.Log
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -70,18 +63,6 @@ private const val TAG = "ConversationScreen"
 // is drawn rather than disabled.
 private const val DISABLED_CONTENT_ALPHA = 0.38f
 
-// The output devices whose removal means the sound can only continue on the phone's own speaker.
-// Removals are reported for inputs as well, and only the output side matters here.
-private val HEADSET_OUTPUT_TYPES = setOf(
-    AudioDeviceInfo.TYPE_BLUETOOTH_A2DP,
-    AudioDeviceInfo.TYPE_BLUETOOTH_SCO,
-    AudioDeviceInfo.TYPE_BLE_HEADSET,
-    AudioDeviceInfo.TYPE_BLE_SPEAKER,
-    AudioDeviceInfo.TYPE_WIRED_HEADSET,
-    AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
-    AudioDeviceInfo.TYPE_USB_HEADSET,
-)
-
 // The Pause icon is not in material-icons-core, only in the ~4 MB extended artifact.
 // Two filled rectangles on a 24×24 viewport match the standard Material pause glyph exactly.
 private val PauseIcon: ImageVector = ImageVector.Builder(
@@ -131,45 +112,34 @@ fun ConversationScreen(
     var playingMessageId by remember { mutableStateOf<Int?>(null) }
     var isPlaybackPaused by remember { mutableStateOf(false) }
 
-    val audioManager = remember { context.getSystemService(AudioManager::class.java) }
-    val audioFocusRequest = remember {
-        AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                    .build(),
-            )
-            // The listener runs on the main looper, because no handler is given. A transient loss
-            // that allows ducking is a notification or a navigation prompt and must not end the
-            // conversation; the other two losses mean the audio is gone.
-            .setOnAudioFocusChangeListener { focusChange ->
-                when (focusChange) {
-                    AudioManager.AUDIOFOCUS_LOSS,
-                    AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-                    -> conversationViewModel.endWithError("Error: Another app took the audio")
-                }
-            }
-            .build()
-    }
-
-    val scoManager = remember { BluetoothScoManager(context) }
-
-    val speechManager = remember {
-        SpeechRecognizer(
+    val voiceAudioSession = remember {
+        VoiceAudioSession(
             context = context,
-            onResult = { text, audioFilePath ->
+            shouldEndOnHeadsetRemoval = {
+                conversationViewModel.state.value != ConversationState.Idle
+            },
+            onSpeechResult = { text, audioFilePath ->
                 rmsLevel = 0f
                 conversationViewModel.onSpeechResult(text, audioFilePath)
             },
-            onSpeechSegmentEnded = { conversationViewModel.playStopTone(scoManager.isCallModeConfirmed) },
-            onBlankTranscript = { conversationViewModel.playStartTone(scoManager.isCallModeConfirmed) },
+            onSpeechSegmentEnded = { callModeActive ->
+                conversationViewModel.playStopTone(callModeActive)
+            },
+            onBlankTranscript = { callModeActive ->
+                conversationViewModel.playStartTone(callModeActive)
+            },
             onError = { error ->
                 Log.w(TAG, "Speech error: $error")
                 rmsLevel = 0f
                 conversationViewModel.endWithError("Error: $error")
             },
             onRmsChanged = { rms -> rmsLevel = rms },
+            onAudioFocusLost = {
+                conversationViewModel.endWithError("Error: Another app took the audio")
+            },
+            onHeadsetDisconnected = {
+                conversationViewModel.endWithError("Error: The headset was disconnected")
+            },
         )
     }
 
@@ -197,7 +167,7 @@ fun ConversationScreen(
         val mediaSession = if (mediaSessionActive) {
             ConversationMediaSession(
                 context = context,
-                currentState = { conversationViewModel.state.value },
+                canInterrupt = { conversationViewModel.state.value == ConversationState.Speaking },
                 onStopConversation = { conversationViewModel.stopConversation() },
                 onInterruptSpeaking = interruptSpeaking,
             )
@@ -208,39 +178,18 @@ fun ConversationScreen(
     }
 
     DisposableEffect(Unit) {
-        // The error tone has to come after the recorder or the reply has stopped and, while the
-        // screen is still in Listening, before the end of the turn withdraws Bluetooth call mode,
-        // so the view model asks the screen for that step. The flag it returns is read here, while
-        // call mode is still up.
+        // The headset callback lives as long as the screen and destroy() unregisters it. The error
+        // tone has to come after the recorder or the reply has stopped and, while the screen is
+        // still in Listening, before the end of the turn withdraws Bluetooth call mode, so the view
+        // model asks the screen for that step.
+        voiceAudioSession.attach()
         conversationViewModel.stopAudioForError = {
             // The sound of the reply has to end before the tone. Its recording goes on receiving
             // the rest of the stream, so the reply is still attached in full afterwards.
             sonioxTts.stopPlayback()
-            when (conversationViewModel.state.value) {
-                ConversationState.Listening -> speechManager.stopListening()
-                ConversationState.Sending, ConversationState.Speaking, ConversationState.Idle -> Unit
-            }
-            scoManager.isCallModeConfirmed
+            voiceAudioSession.stopAudioForError()
         }
-        // The registration reports the devices already present through onAudioDevicesAdded, which
-        // is not acted on, so only a removal during a conversation matters here.
-        val audioDeviceCallback = object : AudioDeviceCallback() {
-            override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>) {
-                val headsetRemoved = removedDevices.any { device ->
-                    device.isSink && device.type in HEADSET_OUTPUT_TYPES
-                }
-                if (!headsetRemoved) return
-                if (conversationViewModel.state.value == ConversationState.Idle) return
-                // The device that carried call mode is gone, so a communication sound would end up
-                // in the phone earpiece. Withdrawing the request first clears isCallModeConfirmed,
-                // which makes the error tone play as media; stop() is idempotent.
-                scoManager.stop(audioManager)
-                conversationViewModel.endWithError("Error: The headset was disconnected")
-            }
-        }
-        audioManager.registerAudioDeviceCallback(audioDeviceCallback, Handler(Looper.getMainLooper()))
         onDispose {
-            audioManager.unregisterAudioDeviceCallback(audioDeviceCallback)
             conversationViewModel.stopAudioForError = null
             replayPlayer?.stop()
             replayPlayer?.release()
@@ -248,19 +197,14 @@ fun ConversationScreen(
             sonioxTts.stopPlayback()
             sonioxTts.abortRecordings()
             sonioxTts.closeConnection()
-            speechManager.stopListening()
-            scoManager.stop(audioManager)
-            scoManager.destroy()
-            audioManager.abandonAudioFocusRequest(audioFocusRequest)
-            context.stopService(Intent(context, ConversationService::class.java))
-            speechManager.destroy()
+            voiceAudioSession.destroy()
         }
     }
 
     // Initialize the speech recognizer once on first composition.
     LaunchedEffect(Unit) {
         try {
-            speechManager.initialize()
+            voiceAudioSession.initialize()
             speechReady = true
         } catch (exception: Exception) {
             if (exception is CancellationException) throw exception
@@ -285,20 +229,10 @@ fun ConversationScreen(
                 // Sending because the chat request failed, so the connection of that turn is
                 // closed here.
                 sonioxTts.closeConnection()
-                // Without the audio focus the user would not hear the reply, so the turn ends here,
-                // before the service, call mode and the recorder start.
-                if (audioManager.requestAudioFocus(audioFocusRequest) != AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
-                    conversationViewModel.endWithError("Error: The audio is in use by another app")
+                // The session reports a start that did not happen through its error callback, which
+                // ends the turn, so there is nothing left to do here.
+                if (!voiceAudioSession.enterListening()) {
                     return@LaunchedEffect
-                }
-                context.startForegroundService(Intent(context, ConversationService::class.java))
-                // The order matters for a Bluetooth headset: it switches to call mode when
-                // scoManager.start() is called and drops sounds played while it is switching, so
-                // the start tone comes last, after the mode change and the recorder.
-                scoManager.start(audioManager)
-                speechManager.preferredInputDevice = scoManager.preferredInputDevice
-                if (speechManager.startListening()) {
-                    conversationViewModel.playStartTone(scoManager.isCallModeConfirmed)
                 }
             }
             ConversationState.Speaking -> {
@@ -307,8 +241,7 @@ fun ConversationScreen(
                 replayPlayer = null
                 playingMessageId = null
                 isPlaybackPaused = false
-                speechManager.stopListening()
-                scoManager.stop(audioManager)
+                voiceAudioSession.leaveListening()
                 val reply = messages.lastOrNull { !it.isUser }
                 if (reply != null) {
                     try {
@@ -332,8 +265,7 @@ fun ConversationScreen(
                 replayPlayer = null
                 playingMessageId = null
                 isPlaybackPaused = false
-                speechManager.stopListening()
-                scoManager.stop(audioManager)
+                voiceAudioSession.leaveListening()
                 // The connection is opened here, while the chat server is still working on the
                 // reply, so that the time it takes to connect is not added to the time until the
                 // reply is heard. It sends a keepalive while it waits, because Soniox closes a
@@ -341,15 +273,13 @@ fun ConversationScreen(
                 sonioxTts.openConnection()
             }
             ConversationState.Idle -> {
-                speechManager.stopListening()
-                scoManager.stop(audioManager)
+                voiceAudioSession.leaveListening()
                 // Only the sound ends here. A reply that was interrupted is still arriving, and
                 // replay is only offered in Idle, so the Stop that precedes a replay must not cut
                 // its recording short.
                 sonioxTts.stopPlayback()
                 sonioxTts.closeConnection()
-                audioManager.abandonAudioFocusRequest(audioFocusRequest)
-                context.stopService(Intent(context, ConversationService::class.java))
+                voiceAudioSession.releaseAudio()
             }
         }
     }

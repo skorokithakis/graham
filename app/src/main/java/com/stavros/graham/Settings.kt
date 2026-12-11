@@ -10,6 +10,8 @@ private const val KEY_TONES_ENABLED = "tonesEnabled"
 private const val KEY_SONIOX_API_KEY = "sonioxApiKey"
 private const val KEY_SONIOX_REGION = "sonioxRegion"
 private const val KEY_SONIOX_VOICE = "sonioxVoice"
+private const val KEY_SYMPHONY_BASE_URL = "symphonyBaseUrl"
+private const val KEY_SYMPHONY_API_TOKEN = "symphonyApiToken"
 
 const val DEFAULT_SERVER_URL = "http://10.0.2.2:3000/chat"
 const val DEFAULT_BODY_TEMPLATE = """{"message": "${'$'}transcript", "source": "graham", "sender": "stavros"}"""
@@ -21,6 +23,8 @@ const val DEFAULT_TONES_ENABLED = true
 const val DEFAULT_SONIOX_API_KEY = ""
 const val DEFAULT_SONIOX_REGION = "eu"
 const val DEFAULT_SONIOX_VOICE = "Sebastian"
+const val DEFAULT_SYMPHONY_BASE_URL = ""
+const val DEFAULT_SYMPHONY_API_TOKEN = ""
 
 class Settings(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -54,4 +58,12 @@ class Settings(context: Context) {
     var sonioxVoice: String
         get() = prefs.getString(KEY_SONIOX_VOICE, DEFAULT_SONIOX_VOICE) ?: DEFAULT_SONIOX_VOICE
         set(value) = prefs.edit().putString(KEY_SONIOX_VOICE, value).apply()
+
+    var symphonyBaseUrl: String
+        get() = prefs.getString(KEY_SYMPHONY_BASE_URL, DEFAULT_SYMPHONY_BASE_URL) ?: DEFAULT_SYMPHONY_BASE_URL
+        set(value) = prefs.edit().putString(KEY_SYMPHONY_BASE_URL, value).apply()
+
+    var symphonyApiToken: String
+        get() = prefs.getString(KEY_SYMPHONY_API_TOKEN, DEFAULT_SYMPHONY_API_TOKEN) ?: DEFAULT_SYMPHONY_API_TOKEN
+        set(value) = prefs.edit().putString(KEY_SYMPHONY_API_TOKEN, value).apply()
 }
