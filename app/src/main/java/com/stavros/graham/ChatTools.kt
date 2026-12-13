@@ -1,6 +1,7 @@
 package com.stavros.graham
 
 import android.Manifest
+import android.app.SearchManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
@@ -10,6 +11,7 @@ import android.location.LocationManager
 import android.net.Uri
 import android.os.CancellationSignal
 import android.provider.AlarmClock
+import android.provider.MediaStore
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -35,6 +37,13 @@ private const val LOCATION_TIMEOUT_MILLISECONDS = 10_000L
 // A day is the longest timer the app offers, so a misheard number does not ask the clock app for a
 // timer the user would cancel long before it rings.
 private const val MAXIMUM_TIMER_SECONDS = 86_400
+
+// The app is named rather than left to Android's chooser, because the user picked these apps and
+// the phone is being listened to rather than looked at: a chooser would wait for a tap nobody is
+// in a position to make. Naming the package needs no <queries> entry, since the visibility rules
+// only hide what a package lookup would find, not what an explicit start can reach.
+private const val GOOGLE_MAPS_PACKAGE = "com.google.android.apps.maps"
+private const val SPOTIFY_PACKAGE = "com.spotify.music"
 
 /**
  * One function the bot can call during a chat turn.
@@ -72,6 +81,8 @@ object ChatTools {
         setTimerTool(context),
         setAlarmTool(context),
         callNumberTool(context, endConversation, onEndingFailure),
+        navigateToTool(context, endConversation, onEndingFailure),
+        playMusicTool(context, endConversation, onEndingFailure),
     )
 
     private fun hangUpTool(endConversation: () -> Unit) = ChatTool(
@@ -206,7 +217,7 @@ object ChatTools {
                     .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
                 val label = (arguments.opt("label") as? String)?.trim().orEmpty()
                 if (label.isNotEmpty()) intent.putExtra(AlarmClock.EXTRA_MESSAGE, label)
-                startClockApp(context, intent, "No clock app on the phone can set a timer.")
+                startApp(context, intent, "No clock app on the phone can set a timer.")
                     ?: "Asked the clock app to start a $seconds-second timer."
             }
         },
@@ -253,7 +264,7 @@ object ChatTools {
                     .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
                 val label = (arguments.opt("label") as? String)?.trim().orEmpty()
                 if (label.isNotEmpty()) intent.putExtra(AlarmClock.EXTRA_MESSAGE, label)
-                startClockApp(context, intent, "No clock app on the phone can set an alarm.")
+                startApp(context, intent, "No clock app on the phone can set an alarm.")
                     ?: "Asked the clock app to set an alarm for %02d:%02d.".format(hour, minute)
             }
         },
@@ -300,6 +311,110 @@ object ChatTools {
             ""
         },
     )
+
+    private fun navigateToTool(
+        context: Context,
+        endConversation: () -> Unit,
+        onEndingFailure: (String) -> Unit,
+    ) = ChatTool(
+        name = "navigate_to",
+        description = VOICE_CONTEXT + "Open Google Maps with driving directions to a place. Say " +
+            "the destination aloud in your reply before opening it, so the user can check it: " +
+            "Maps picks the place out of free text, and a vague name can match the wrong one. " +
+            "The conversation ends and Maps opens once your reply has been spoken.",
+        parameters = JSONObject()
+            .put("type", "object")
+            .put(
+                "properties",
+                JSONObject().put(
+                    "destination",
+                    JSONObject()
+                        .put("type", "string")
+                        .put(
+                            "description",
+                            "The place to drive to, as a name or as an address.",
+                        ),
+                ),
+            )
+            .put("required", JSONArray().put("destination")),
+        endsConversation = true,
+        run = { arguments ->
+            // optString would turn a JSON null into the string "null", which Maps would then
+            // search for as a place name.
+            val destination = (arguments.opt("destination") as? String)?.trim().orEmpty()
+            // The conversation ends before Maps opens, because the app holds the microphone, the
+            // call mode and the audio focus, and Maps covers the conversation screen anyway.
+            endConversation()
+            val failure = if (destination.isEmpty()) {
+                "I did not have a destination to navigate to."
+            } else {
+                // The car is the one mode the user asked for, so every destination is driven to;
+                // the navigation URI's other modes would need a choice the reply cannot make.
+                startApp(
+                    context,
+                    Intent(
+                        Intent.ACTION_VIEW,
+                        Uri.parse("google.navigation:q=${Uri.encode(destination)}&mode=d"),
+                    ).setPackage(GOOGLE_MAPS_PACKAGE),
+                    "Google Maps is not installed on the phone.",
+                )
+            }
+            if (failure != null) onEndingFailure(failure)
+            ""
+        },
+    )
+
+    private fun playMusicTool(
+        context: Context,
+        endConversation: () -> Unit,
+        onEndingFailure: (String) -> Unit,
+    ) = ChatTool(
+        name = "play_music",
+        description = VOICE_CONTEXT + "Play music in Spotify. The conversation ends and Spotify " +
+            "starts the music once your reply has been spoken.",
+        parameters = JSONObject()
+            .put("type", "object")
+            .put(
+                "properties",
+                JSONObject().put(
+                    "query",
+                    JSONObject()
+                        .put("type", "string")
+                        .put(
+                            "description",
+                            "What the user asked to hear: a song, an artist, an album or a " +
+                                "playlist.",
+                        ),
+                ),
+            )
+            .put("required", JSONArray().put("query")),
+        endsConversation = true,
+        run = { arguments ->
+            // optString would turn a JSON null into the string "null", which Spotify would then
+            // search for.
+            val query = (arguments.opt("query") as? String)?.trim().orEmpty()
+            // The conversation ends before Spotify opens, because Spotify takes the audio focus
+            // for its playback; ending first is also what keeps that focus change from being read
+            // as a lost conversation.
+            endConversation()
+            val failure = if (query.isEmpty()) {
+                "I did not have anything to play."
+            } else {
+                // The play-from-search action is what lets the query pick a song, an artist, an
+                // album or a playlist alike, rather than a media button that needs playback to
+                // have been started first.
+                startApp(
+                    context,
+                    Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
+                        .putExtra(SearchManager.QUERY, query)
+                        .setPackage(SPOTIFY_PACKAGE),
+                    "Spotify is not installed on the phone.",
+                )
+            }
+            if (failure != null) onEndingFailure(failure)
+            ""
+        },
+    )
 }
 
 private fun startCall(context: Context, number: String): String? =
@@ -316,10 +431,10 @@ private fun startCall(context: Context, number: String): String? =
         "The phone permission is not granted, so the call was not made."
     }
 
-// The clock app's screen opens in front of the conversation. A background start that Android
-// refuses is silent, so the result says the clock app was asked rather than that the alarm is
-// certainly set, and only a missing clock app can be reported as a failure.
-private fun startClockApp(context: Context, intent: Intent, unavailable: String): String? =
+// Another app's screen opens in front of the conversation. A background start that Android
+// refuses is silent, so the result says the app was asked rather than that the action is certainly
+// done, and only an app the phone does not have can be reported as a failure.
+private fun startApp(context: Context, intent: Intent, unavailable: String): String? =
     try {
         context.startActivity(intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
         null
