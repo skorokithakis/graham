@@ -44,6 +44,7 @@ fun SettingsScreen(onSave: () -> Unit) {
     var symphonyApiToken by remember { mutableStateOf(settings.symphonyApiToken) }
     var spotifyClientId by remember { mutableStateOf(settings.spotifyClientId) }
     var spotifyClientSecret by remember { mutableStateOf(settings.spotifyClientSecret) }
+    var callContactWhitelist by remember { mutableStateOf(settings.callContactWhitelist) }
 
     Column(
         modifier = Modifier
@@ -118,6 +119,20 @@ fun SettingsScreen(onSave: () -> Unit) {
         )
 
         OutlinedTextField(
+            value = callContactWhitelist,
+            onValueChange = { callContactWhitelist = it },
+            label = { Text("Contacts that are called without asking") },
+            supportingText = {
+                Text(
+                    "One display name per line, spelled as the contact is. call_contact calls " +
+                        "these at once and asks about every other contact first.",
+                )
+            },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 3,
+        )
+
+        OutlinedTextField(
             value = sonioxApiKey,
             onValueChange = { sonioxApiKey = it },
             label = { Text("Soniox API key") },
@@ -181,6 +196,7 @@ fun SettingsScreen(onSave: () -> Unit) {
                 settings.symphonyApiToken = symphonyApiToken
                 settings.spotifyClientId = spotifyClientId
                 settings.spotifyClientSecret = spotifyClientSecret
+                settings.callContactWhitelist = callContactWhitelist
                 onSave()
             },
             modifier = Modifier.fillMaxWidth(),

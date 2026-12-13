@@ -14,6 +14,7 @@ private const val KEY_SYMPHONY_BASE_URL = "symphonyBaseUrl"
 private const val KEY_SYMPHONY_API_TOKEN = "symphonyApiToken"
 private const val KEY_SPOTIFY_CLIENT_ID = "spotifyClientId"
 private const val KEY_SPOTIFY_CLIENT_SECRET = "spotifyClientSecret"
+private const val KEY_CALL_CONTACT_WHITELIST = "callContactWhitelist"
 
 const val DEFAULT_STAVROBOT_BASE_URL = ""
 const val DEFAULT_API_TOKEN = ""
@@ -29,6 +30,7 @@ const val DEFAULT_SYMPHONY_BASE_URL = ""
 const val DEFAULT_SYMPHONY_API_TOKEN = ""
 const val DEFAULT_SPOTIFY_CLIENT_ID = ""
 const val DEFAULT_SPOTIFY_CLIENT_SECRET = ""
+const val DEFAULT_CALL_CONTACT_WHITELIST = ""
 
 class Settings(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -80,4 +82,19 @@ class Settings(context: Context) {
         get() = prefs.getString(KEY_SPOTIFY_CLIENT_SECRET, DEFAULT_SPOTIFY_CLIENT_SECRET)
             ?: DEFAULT_SPOTIFY_CLIENT_SECRET
         set(value) = prefs.edit().putString(KEY_SPOTIFY_CLIENT_SECRET, value).apply()
+
+    // Stored as the text the settings screen edits, one display name per line.
+    var callContactWhitelist: String
+        get() = prefs.getString(KEY_CALL_CONTACT_WHITELIST, DEFAULT_CALL_CONTACT_WHITELIST)
+            ?: DEFAULT_CALL_CONTACT_WHITELIST
+        set(value) = prefs.edit().putString(KEY_CALL_CONTACT_WHITELIST, value).apply()
+
+    // The names the whitelist actually lists. The text field that edits it can hold blank lines and
+    // lines with space around the name, neither of which is a name: the tool compares whole display
+    // names, so such a line could never match one.
+    var callContactWhitelistNames: List<String>
+        get() = callContactWhitelist.lines().map { it.trim() }.filter { it.isNotEmpty() }
+        set(value) {
+            callContactWhitelist = value.joinToString("\n")
+        }
 }

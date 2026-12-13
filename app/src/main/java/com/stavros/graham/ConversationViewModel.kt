@@ -15,12 +15,26 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+/**
+ * A call the bot's reply asked for that the user has not allowed before: the contact's display name,
+ * the label of the number's type and the number itself. The number is here because it has to be
+ * shown and dialled; the bot only ever sent the name.
+ */
+data class PendingCall(val name: String, val label: String, val number: String)
+
 class ConversationViewModel(application: Application) : AndroidViewModel(application) {
     private val _state = MutableStateFlow(ConversationState.Idle)
     val state: StateFlow<ConversationState> = _state.asStateFlow()
 
     private val _messages = MutableStateFlow<List<ChatMessage>>(emptyList())
     val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
+
+    // A call the bot asked for that the user has not allowed before. It waits in Idle, because the
+    // reply has been spoken and the conversation ended by the time the tool asks; it is cleared
+    // when a conversation starts, so a dialog the user walked away from cannot dial during a later
+    // one.
+    private val _pendingCall = MutableStateFlow<PendingCall?>(null)
+    val pendingCall: StateFlow<PendingCall?> = _pendingCall.asStateFlow()
 
     private var nextMessageId = 0
     // The ending a reply asked for, run once the reply has been spoken. Interrupting the reply
@@ -57,13 +71,17 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         context = getApplication<Application>(),
         settings = settings,
         endConversation = { performHangup() },
-        onEndingFailure = { message ->
-            // An ending tool runs after the conversation has ended, so its failure cannot go
-            // through endWithError, which does nothing in Idle; it reports itself the same way.
-            addErrorMessage("Error: $message")
-            viewModelScope.launch { playErrorTone(callModeActive = false) }
-        },
+        onEndingFailure = { message -> reportEndingFailure(message) },
+        onPendingCall = { pending -> _pendingCall.value = pending },
     )
+
+    // An ending tool runs after the conversation has ended, so its failure cannot go through
+    // endWithError, which does nothing in Idle; it reports itself the same way. The dialog's call
+    // fails at the same point, after the reply has been spoken, so it reports the same way.
+    private fun reportEndingFailure(message: String) {
+        addErrorMessage("Error: $message")
+        viewModelScope.launch { playErrorTone(callModeActive = false) }
+    }
 
     /**
      * Stops the audio the screen owns before the error tone, and returns whether a Bluetooth
@@ -94,6 +112,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         // first question is being asked. An ending never starts a conversation, so it cannot
         // cancel itself through this.
         endingJob?.cancel()
+        _pendingCall.value = null
         _state.value = ConversationState.Listening
     }
 
@@ -178,8 +197,30 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             // A Stop between the decision and this launch ends the turn, and the ending belongs to
             // the turn it was asked for, so it must not run after that.
             if (_state.value == ConversationState.Idle) return@launch
-            ending.tool.run(ending.arguments)
+            ending.perform()
         }
+    }
+
+    /**
+     * Dials the call the confirmation dialog is showing. Always allow also adds the contact's
+     * display name to the whitelist, so that the same contact is called without asking next time.
+     *
+     * The failure has nobody left to tell the bot, so it is reported the way an ending tool's
+     * failure is: an error bubble and the error tone. The pending call is cleared first, so the
+     * dialog goes away as the phone app comes up, and so that a second tap cannot dial twice.
+     */
+    fun confirmPendingCall(alwaysAllow: Boolean) {
+        val call = _pendingCall.value ?: return
+        _pendingCall.value = null
+        if (alwaysAllow) {
+            settings.callContactWhitelistNames = settings.callContactWhitelistNames + call.name
+        }
+        val failure = callContactNumber(getApplication<Application>(), call.number)
+        if (failure != null) reportEndingFailure(failure)
+    }
+
+    fun cancelPendingCall() {
+        _pendingCall.value = null
     }
 
     /**

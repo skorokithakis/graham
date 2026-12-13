@@ -51,11 +51,13 @@ Bot responses are rendered with Markdown in the conversation view, then spoken
 back as natural speech. Text the bot sends together with a tool call is shown
 but not spoken; only its final reply is. The bot can call tools the app offers:
 `hang_up` and `call_number` end the conversation, the second after dialling;
-`get_location` reads the phone's position; `set_timer` and `set_alarm` set the
-clock app's timer and alarm; `set_tones` and `set_speech_speed` change this
-app's own settings. Start asks for the microphone, location and phone
-permissions together; only the microphone is required, and a tool whose
-permission is denied tells the bot so.
+`call_contact` dials a contact by name once the bot's reply has been spoken,
+asking first if the contact is not in the whitelist in Settings; `get_location`
+reads the phone's position; `set_timer` and `set_alarm` set the clock app's timer
+and alarm; `set_tones` and `set_speech_speed` change this app's own settings.
+Start asks for the microphone, location, phone and contacts permissions
+together; only the microphone is required, and a tool whose permission is denied
+tells the bot so.
 
 The app pauses other media when a conversation starts and resumes it when you
 stop. If another app takes the audio, or the audio is already in use when you
@@ -97,6 +99,9 @@ In the app, open the drawer and tap **Settings** to configure:
   (`Sebastian` by default).
 - **TTS speed**: The speaking rate, from 0.7 to 1.3.
 - **Tones**: Enable or disable the app's audio cues.
+- **Contacts that are called without asking**: One contact display name per
+  line; `call_contact` calls these at once and asks before calling any other
+  contact.
 
 There are also built-in **About** and **Model status** screens so you can verify
 the speech detection assets are installed correctly.

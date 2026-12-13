@@ -29,7 +29,22 @@ private const val MAXIMUM_TURN_REQUESTS = 10
  */
 class ChatResult(val reply: String, val ending: EndingToolCall?)
 
-class EndingToolCall(val tool: ChatTool, val arguments: JSONObject)
+/**
+ * The action that ends a conversation, ready to run once the reply has been heard: the tool the bot
+ * called with the arguments it sent, or the action the tool's check resolved when it had to look
+ * something up to know whether the call could be made at all.
+ */
+class EndingToolCall(
+    private val tool: ChatTool,
+    private val arguments: JSONObject,
+    private val action: (suspend () -> String)? = null,
+) {
+    // The string is discarded either way: an ending gets no follow-up request to carry a result.
+    suspend fun perform() {
+        val resolved = action
+        if (resolved != null) resolved() else tool.run(arguments)
+    }
+}
 
 class ChatClient(private val baseUrl: String, private val apiToken: String) {
     private val httpClient = OkHttpClient.Builder()
@@ -82,13 +97,13 @@ class ChatClient(private val baseUrl: String, private val apiToken: String) {
             if (toolCalls == null || toolCalls.length() == 0) {
                 return@withContext ChatResult(reply = content, ending = null)
             }
+            // The calls are resolved before anything is shown, because an ending tool's check can
+            // turn its call into an ordinary tool result, which decides whether the response's
+            // text is the final reply or an intermediate bubble.
+            val calls = resolveCalls(toolCalls, tools)
             // A response that ends the conversation is shown as the final reply, so its text is
             // not also shown as an intermediate bubble.
-            val hasEndingCall = (0 until toolCalls.length()).any { index ->
-                val name = toolCalls.getJSONObject(index).getJSONObject("function").optString("name")
-                tools.any { it.name == name && it.endsConversation }
-            }
-            if (content.isNotBlank() && !hasEndingCall) onIntermediateText(content)
+            if (content.isNotBlank() && calls.none { it.isEnding }) onIntermediateText(content)
             messages.put(
                 JSONObject()
                     .put("role", "assistant")
@@ -97,33 +112,24 @@ class ChatClient(private val baseUrl: String, private val apiToken: String) {
             )
 
             var ending: EndingToolCall? = null
-            for (index in 0 until toolCalls.length()) {
-                val call = toolCalls.getJSONObject(index)
-                val function = call.getJSONObject("function")
-                val name = function.optString("name")
-                val tool = tools.firstOrNull { it.name == name }
-                if (tool == null) {
-                    // The model can name a tool it was not offered. Reporting it as the result
-                    // lets it recover instead of failing a turn the user is waiting on.
-                    messages.put(toolResult(call, "Unknown tool: $name"))
+            for (call in calls) {
+                val result = call.result
+                if (result != null) {
+                    messages.put(toolResult(call.raw, result))
                     continue
                 }
-                val arguments = try {
-                    parseArguments(function)
-                } catch (exception: JSONException) {
-                    messages.put(toolResult(call, "Invalid arguments: ${exception.message}"))
-                    continue
-                }
+                val tool = call.tool!!
+                val arguments = call.arguments!!
                 if (tool.endsConversation) {
                     // Only one ending action can follow a turn. Two of them in one response would
                     // be a model mistake, so the first one is the one that counts.
-                    if (ending == null) ending = EndingToolCall(tool, arguments)
+                    if (ending == null) ending = EndingToolCall(tool, arguments, call.action)
                     continue
                 }
                 // A tool changes settings or opens another app, so one that arrives after Stop
                 // cancelled the turn must not run.
                 currentCoroutineContext().ensureActive()
-                messages.put(toolResult(call, runTool(tool, arguments)))
+                messages.put(toolResult(call.raw, runTool(tool, arguments)))
             }
 
             if (ending != null) {
@@ -192,6 +198,50 @@ class ChatClient(private val baseUrl: String, private val apiToken: String) {
             exception.message ?: exception.toString()
         }
 
+    // Each call of a response, resolved to the tool it names and its arguments, or to the result
+    // that goes back to the bot in place of running it. An ending tool's check runs here: a check
+    // that reports a reason refuses the action, and the call becomes an ordinary tool result so the
+    // bot can answer it and the conversation carries on.
+    private suspend fun resolveCalls(toolCalls: JSONArray, tools: List<ChatTool>): List<PreparedCall> =
+        (0 until toolCalls.length()).map { index ->
+            val call = toolCalls.getJSONObject(index)
+            val function = call.getJSONObject("function")
+            val name = function.optString("name")
+            val tool = tools.firstOrNull { it.name == name }
+            if (tool == null) {
+                // The model can name a tool it was not offered. Reporting it as the result lets
+                // it recover instead of failing a turn the user is waiting on.
+                return@map PreparedCall(call, result = "Unknown tool: $name")
+            }
+            val arguments = try {
+                parseArguments(function)
+            } catch (exception: JSONException) {
+                return@map PreparedCall(call, result = "Invalid arguments: ${exception.message}")
+            }
+            // A check reads the address book or similar, so a call that arrives after Stop
+            // cancelled the turn must not run its check either.
+            currentCoroutineContext().ensureActive()
+            val check = if (tool.endsConversation) runCheck(tool, arguments) else ToolCheck()
+            PreparedCall(
+                raw = call,
+                tool = tool,
+                arguments = arguments,
+                result = check.rejection,
+                action = check.action,
+            )
+        }
+
+    // A check that fails reports its message as the call's result, the way a tool that throws does,
+    // so the bot can tell the user what went wrong and carry on with the turn.
+    private fun runCheck(tool: ChatTool, arguments: JSONObject): ToolCheck =
+        try {
+            tool.check?.invoke(arguments) ?: ToolCheck()
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (exception: Exception) {
+            ToolCheck(rejection = exception.message ?: exception.toString())
+        }
+
     private fun parseArguments(function: JSONObject): JSONObject {
         val arguments = function.optString("arguments")
         return if (arguments.isBlank()) JSONObject() else JSONObject(arguments)
@@ -211,4 +261,19 @@ class ChatClient(private val baseUrl: String, private val apiToken: String) {
         } catch (_: JSONException) {
             null
         }
+}
+
+// One call of a response, resolved before anything runs: either a tool with its arguments, or the
+// result that answers it without the tool running (an unknown tool, arguments that do not parse, or
+// an ending whose check refused the action). A call with a result is not an ending, which is what
+// makes the response's text an intermediate bubble rather than the reply. A check that resolved what
+// the ending needs also leaves the action to run here, because the ending must not repeat the query.
+private class PreparedCall(
+    val raw: JSONObject,
+    val tool: ChatTool? = null,
+    val arguments: JSONObject? = null,
+    val result: String? = null,
+    val action: (suspend () -> String)? = null,
+) {
+    val isEnding: Boolean get() = result == null && tool?.endsConversation == true
 }

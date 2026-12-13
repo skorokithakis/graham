@@ -11,6 +11,9 @@ import android.media.AudioManager
 import android.net.Uri
 import android.os.CancellationSignal
 import android.provider.AlarmClock
+import android.provider.ContactsContract
+import android.provider.ContactsContract.CommonDataKinds.Phone
+import android.provider.ContactsContract.DisplayNameSources
 import android.util.Base64
 import android.view.KeyEvent
 import androidx.core.content.ContextCompat
@@ -51,6 +54,14 @@ private const val LOCATION_TIMEOUT_MILLISECONDS = 10_000L
 // timer the user would cancel long before it rings.
 private const val MAXIMUM_TIMER_SECONDS = 86_400
 
+// A shorter name matches most of an address book, so the bot has to ask for a fuller one; a name
+// the address book holds in full is exempt, because there is nothing fuller to ask for.
+private const val MINIMUM_CONTACT_QUERY_LENGTH = 4
+
+// A name list is spoken to the user by the bot's next reply, and a long one would take longer to
+// read than the question it asks: past this many, the bot asks for a more specific name instead.
+private const val MAXIMUM_LISTED_CONTACTS = 10
+
 // The wait for the conversation's media session to go away. The screen releases it a frame after
 // the state becomes Idle, so the usual wait is well under a tenth of a second; the limit only
 // matters if the screen never releases it, which leaves the user waiting for music that cannot
@@ -84,6 +95,20 @@ private val spotifyHttpClient = OkHttpClient.Builder()
     .build()
 
 /**
+ * The answer of a [ChatTool.check].
+ *
+ * @param rejection a message that goes back to the bot as the tool's result, in place of the call
+ * being made; the call then does not end the turn. Null lets the call go ahead.
+ * @param action what the ending runs instead of the tool, for a check that has already resolved what
+ * the action needs: resolving it again would be a second query, and the ending runs on the main
+ * thread once the reply has been spoken. Null leaves the tool's own run to act.
+ */
+class ToolCheck(
+    val rejection: String? = null,
+    val action: (suspend () -> String)? = null,
+)
+
+/**
  * One function the bot can call during a chat turn.
  *
  * @param endsConversation true for a tool that ends the voice conversation. [ChatClient] does not
@@ -91,12 +116,22 @@ private val spotifyHttpClient = OkHttpClient.Builder()
  * action can take the microphone, Bluetooth call mode and the audio focus from it. The caller runs
  * it once the reply has been heard, and the string it returns is never sent anywhere, because the
  * server turn it would answer has no listener left.
+ * @param check a step of an ending tool that runs while the conversation is still going. A refusal
+ * it returns is sent back to the bot as the tool's result, and the tool then does not end the turn,
+ * so a tool whose action cannot be performed can say why and let the bot answer that instead of
+ * ending a conversation it has no call to make. A check can also carry the action the ending runs,
+ * when it has resolved what that action needs. It runs before the response's text is shown, because
+ * a call the check refuses leaves the turn going and its text an intermediate bubble.
+ * @param run the tool's action. For a non-ending tool its string is the result sent back to the bot;
+ * for an ending tool nothing is sent. A checked ending that returns its action from the check does
+ * not run this.
  */
 class ChatTool(
     val name: String,
     val description: String,
     val parameters: JSONObject,
     val endsConversation: Boolean = false,
+    val check: ((arguments: JSONObject) -> ToolCheck)? = null,
     val run: suspend (arguments: JSONObject) -> String,
 )
 
@@ -111,6 +146,7 @@ object ChatTools {
         settings: Settings,
         endConversation: () -> Unit,
         onEndingFailure: (String) -> Unit,
+        onPendingCall: (PendingCall) -> Unit,
     ): List<ChatTool> = listOf(
         hangUpTool(endConversation),
         setSpeechSpeedTool(settings),
@@ -119,6 +155,7 @@ object ChatTools {
         setTimerTool(context),
         setAlarmTool(context),
         callNumberTool(context, endConversation, onEndingFailure),
+        callContactTool(context, settings, endConversation, onEndingFailure, onPendingCall),
         navigateToTool(context, endConversation, onEndingFailure),
         resumeMusicTool(context, endConversation, onEndingFailure),
         playSongTool(context, settings, endConversation, onEndingFailure),
@@ -347,6 +384,62 @@ object ChatTools {
                 else -> startCall(context, number)
             }
             if (failure != null) onEndingFailure(failure)
+            ""
+        },
+    )
+
+    private fun callContactTool(
+        context: Context,
+        settings: Settings,
+        endConversation: () -> Unit,
+        onEndingFailure: (String) -> Unit,
+        onPendingCall: (PendingCall) -> Unit,
+    ) = ChatTool(
+        name = "call_contact",
+        description = VOICE_CONTEXT + "Call one of the user's contacts by name. Say the contact's " +
+            "name aloud in your reply before calling them, so the user can check it. Send the " +
+            "name only: the number stays on the phone and you never see it. The conversation " +
+            "ends and the call starts once your reply has been spoken.",
+        parameters = JSONObject()
+            .put("type", "object")
+            .put(
+                "properties",
+                JSONObject().put(
+                    "name",
+                    JSONObject()
+                        .put("type", "string")
+                        .put(
+                            "description",
+                            "The contact's name as the user said it, which can be their full name " +
+                                "or the beginning of it.",
+                        ),
+                ),
+            )
+            .put("required", JSONArray().put("name")),
+        endsConversation = true,
+        // The address book decides whether there is a call to make at all, which the conversation
+        // has to know before the reply is spoken: a name that resolves to nothing, to several
+        // contacts or to several that share one name is a question back to the user, not the end of
+        // the conversation.
+        check = { arguments ->
+            // optString would turn a JSON null into the string "null", which would then be looked
+            // up as a contact.
+            val name = (arguments.opt("name") as? String)?.trim().orEmpty()
+            contactCheck(context, name) { contact, number ->
+                callContactEnding(
+                    context = context,
+                    settings = settings,
+                    contact = contact,
+                    number = number,
+                    endConversation = endConversation,
+                    onEndingFailure = onEndingFailure,
+                    onPendingCall = onPendingCall,
+                )
+            }
+        },
+        run = {
+            // The check resolves the contact and hands the ending its action, so the tool has no
+            // work of its own left to do.
             ""
         },
     )
@@ -634,6 +727,190 @@ private fun startCall(context: Context, number: String): String? =
         // The permission can be taken away between the check and the call.
         "The phone permission is not granted, so the call was not made."
     }
+
+// The call of a whitelisted contact and the call confirmed in the dialog are the same call, so they
+// share one permission check and one ACTION_CALL, the two steps call_number takes. The view model
+// needs it too, because the dialog's Call and Always allow outlive the turn the tool ran in.
+fun callContactNumber(context: Context, number: String): String? =
+    if (context.hasPermission(Manifest.permission.CALL_PHONE)) {
+        startCall(context, number)
+    } else {
+        "The phone permission is not granted, so the call was not made."
+    }
+
+// The answer of the contact lookup: the ending that calls the one contact it resolved, or a refusal
+// that goes back to the bot. The lookup runs here, in the tool loop, because the ending runs on the
+// main thread after the reply and must not touch the address book from there.
+private fun contactCheck(
+    context: Context,
+    name: String,
+    ending: (contact: Contact, number: ContactNumber) -> (suspend () -> String),
+): ToolCheck {
+    if (!context.hasPermission(Manifest.permission.READ_CONTACTS)) {
+        return ToolCheck(rejection = "The contacts permission is not granted, so no call was made.")
+    }
+    val matches = matchingContacts(contactsWithNumbers(context), name)
+    if (name.length < MINIMUM_CONTACT_QUERY_LENGTH &&
+        matches.none { it.displayName.equals(name, ignoreCase = true) }
+    ) {
+        return ToolCheck(
+            rejection = "\"$name\" is too short to look up as a contact; ask the user for the " +
+                "contact's full name.",
+        )
+    }
+    return when {
+        matches.isEmpty() ->
+            ToolCheck(rejection = "No contact with a phone number matches \"$name\".")
+        matches.size == 1 -> {
+            val contact = matches.single()
+            ToolCheck(action = ending(contact, preferredNumber(contact.numbers)))
+        }
+        // The bot sends a name and nothing else, so several contacts with that name cannot be told
+        // apart: dialling one of them could reach the wrong person. A name that differs only in
+        // case is no help either, since it is said the same way.
+        matches.all { it.displayName.equals(matches[0].displayName, ignoreCase = true) } -> {
+            val sharedName = matches[0].displayName
+            ToolCheck(
+                rejection = "${matches.size} contacts share the name \"$sharedName\" and cannot " +
+                    "be told apart; they have to be renamed in Contacts before one of them can " +
+                    "be called.",
+            )
+        }
+        else -> ToolCheck(rejection = severalContactsResult(matches))
+    }
+}
+
+// What the ending does with the contact the check resolved: dial the number at once if the user has
+// allowed the contact, or leave the call for the confirmation dialog. The action only acts on what
+// the check resolved, so nothing is looked up after the reply.
+private fun callContactEnding(
+    context: Context,
+    settings: Settings,
+    contact: Contact,
+    number: ContactNumber,
+    endConversation: () -> Unit,
+    onEndingFailure: (String) -> Unit,
+    onPendingCall: (PendingCall) -> Unit,
+): suspend () -> String {
+    val label = numberLabel(context, number)
+    return {
+        // The conversation ends before the dialler opens, because the call takes the microphone,
+        // the call mode and the audio focus from this app.
+        endConversation()
+        if (contact.displayName in settings.callContactWhitelistNames) {
+            val failure = callContactNumber(context, number.number)
+            if (failure != null) onEndingFailure(failure)
+        } else {
+            // The user has not allowed this contact before, so the call waits for a tap on the
+            // confirmation dialog. The conversation is already over, which is why the pending call
+            // belongs to the view model rather than to the turn.
+            onPendingCall(
+                PendingCall(
+                    name = contact.displayName,
+                    label = label,
+                    number = number.number,
+                ),
+            )
+        }
+        ""
+    }
+}
+
+// A long list is cut off and its remainder given as a count, because the bot's next reply is spoken:
+// ten names are already more than the user can hold on to, and a fuller name is what the turn is
+// waiting for.
+private fun severalContactsResult(matches: List<Contact>): String {
+    val listed = matches.take(MAXIMUM_LISTED_CONTACTS).joinToString(", ") { it.displayName }
+    val remaining = matches.size - MAXIMUM_LISTED_CONTACTS
+    return if (remaining > 0) {
+        "More than one contact matches: $listed, and $remaining more, ask for a more specific name."
+    } else {
+        "More than one contact matches: $listed. Ask the user which one they mean."
+    }
+}
+
+// A contact matches when the query begins its display name or any word of it, so "Anna" finds "Anna
+// Smith" and "Annabel Jones" but not "Joanna". A name typed in full wins over the contacts that
+// merely begin with it, because that is the one the user meant.
+private fun matchingContacts(contacts: List<Contact>, query: String): List<Contact> {
+    val matching = contacts.filter { contact ->
+        contact.displayName.startsWith(query, ignoreCase = true) ||
+            contact.displayName.split(' ').any { it.startsWith(query, ignoreCase = true) }
+    }
+    return matching.filter { it.displayName.equals(query, ignoreCase = true) }.ifEmpty { matching }
+}
+
+// Only the phone table is read, because a contact without a number cannot be called and its rows are
+// the numbers themselves. The rows are grouped by contact ID rather than by display name, because
+// two contacts can share a name and the bot sends nothing that could tell them apart. A name that
+// Contacts takes from a phone number or an email address is skipped: it is not a name, and reading it
+// back as one would put a number or an address in a tool result.
+private fun contactsWithNumbers(context: Context): List<Contact> {
+    val projection = arrayOf(
+        ContactsContract.Data.CONTACT_ID,
+        Phone.DISPLAY_NAME,
+        ContactsContract.Contacts.DISPLAY_NAME_SOURCE,
+        Phone.NUMBER,
+        Phone.TYPE,
+        Phone.LABEL,
+        ContactsContract.Data.IS_SUPER_PRIMARY,
+    )
+    val contactsById = LinkedHashMap<Long, ContactRows>()
+    context.contentResolver.query(Phone.CONTENT_URI, projection, null, null, null)?.use { cursor ->
+        val idIndex = cursor.getColumnIndexOrThrow(ContactsContract.Data.CONTACT_ID)
+        val nameIndex = cursor.getColumnIndexOrThrow(Phone.DISPLAY_NAME)
+        val sourceIndex = cursor.getColumnIndexOrThrow(ContactsContract.Contacts.DISPLAY_NAME_SOURCE)
+        val numberIndex = cursor.getColumnIndexOrThrow(Phone.NUMBER)
+        val typeIndex = cursor.getColumnIndexOrThrow(Phone.TYPE)
+        val labelIndex = cursor.getColumnIndexOrThrow(Phone.LABEL)
+        val superPrimaryIndex = cursor.getColumnIndexOrThrow(ContactsContract.Data.IS_SUPER_PRIMARY)
+        while (cursor.moveToNext()) {
+            val source = cursor.getInt(sourceIndex)
+            if (source == DisplayNameSources.PHONE || source == DisplayNameSources.EMAIL) continue
+            val contactId = cursor.getLong(idIndex)
+            val displayName = cursor.getString(nameIndex)?.trim().orEmpty()
+            val number = cursor.getString(numberIndex)?.trim().orEmpty()
+            if (displayName.isEmpty() || number.isEmpty()) continue
+            contactsById.getOrPut(contactId) { ContactRows(displayName) }.numbers.add(
+                ContactNumber(
+                    number = number,
+                    type = cursor.getInt(typeIndex),
+                    customLabel = cursor.getString(labelIndex),
+                    isSuperPrimary = cursor.getInt(superPrimaryIndex) != 0,
+                ),
+            )
+        }
+    }
+    return contactsById.map { (id, rows) -> Contact(id, rows.displayName, rows.numbers) }
+}
+
+// The default number is the one the user chose for the contact, and a mobile is the one that reaches
+// them away from a desk; anything else is only worth trying when there is nothing better.
+private fun preferredNumber(numbers: List<ContactNumber>): ContactNumber =
+    numbers.firstOrNull { it.isSuperPrimary }
+        ?: numbers.firstOrNull { it.type == Phone.TYPE_MOBILE }
+        ?: numbers.first()
+
+private fun numberLabel(context: Context, number: ContactNumber): String =
+    Phone.getTypeLabel(context.resources, number.type, number.customLabel).toString()
+
+// One number of a contact, with what the confirmation dialog needs to label it.
+private class ContactNumber(
+    val number: String,
+    val type: Int,
+    val customLabel: String?,
+    val isSuperPrimary: Boolean,
+)
+
+// A contact the bot can call: its ID, display name and every number it has. Only the name ever goes
+// back to the bot.
+private class Contact(val id: Long, val displayName: String, val numbers: List<ContactNumber>)
+
+// One contact's rows while the phone table is read, so that a contact with several numbers is one
+// match rather than several.
+private class ContactRows(val displayName: String) {
+    val numbers = mutableListOf<ContactNumber>()
+}
 
 // Another app's screen opens in front of the conversation. A background start that Android
 // refuses is silent, so the result says the app was asked rather than that the action is certainly

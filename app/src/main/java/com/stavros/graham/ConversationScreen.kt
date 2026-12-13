@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.HorizontalDivider
@@ -34,6 +35,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
@@ -105,6 +107,7 @@ fun ConversationScreen(
 ) {
     val state by conversationViewModel.state.collectAsState()
     val messages by conversationViewModel.messages.collectAsState()
+    val pendingCall by conversationViewModel.pendingCall.collectAsState()
     val context = LocalContext.current
 
     var rmsLevel by remember { mutableFloatStateOf(0f) }
@@ -291,9 +294,9 @@ fun ConversationScreen(
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { results ->
-        // RECORD_AUDIO is the only permission a conversation needs. The location and phone
-        // permissions are for the bot's tools, and BLUETOOTH_CONNECT only decides where the sound
-        // goes, so any of those being denied still starts the conversation.
+        // RECORD_AUDIO is the only permission a conversation needs. The location, phone and
+        // contacts permissions are for the bot's tools, and BLUETOOTH_CONNECT only decides where the
+        // sound goes, so any of those being denied still starts the conversation.
         if (results[Manifest.permission.RECORD_AUDIO] == true) {
             conversationViewModel.startListening()
         } else {
@@ -307,6 +310,7 @@ fun ConversationScreen(
             add(Manifest.permission.ACCESS_FINE_LOCATION)
             add(Manifest.permission.ACCESS_COARSE_LOCATION)
             add(Manifest.permission.CALL_PHONE)
+            add(Manifest.permission.READ_CONTACTS)
             // BLUETOOTH_CONNECT is a runtime permission only on API 31+.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 add(Manifest.permission.BLUETOOTH_CONNECT)
@@ -419,6 +423,45 @@ fun ConversationScreen(
                 }
             }
         }
+    }
+
+    // The app's only dialog. A call the bot asked for that the user has not allowed before waits
+    // for a tap here, in Idle, because the reply has been spoken and the conversation has ended by
+    // the time the tool asks. The number is shown with the label of its type so the call can be
+    // checked without it being read aloud.
+    val call = pendingCall
+    if (call != null) {
+        AlertDialog(
+            onDismissRequest = { conversationViewModel.cancelPendingCall() },
+            title = { Text("Call ${call.name}?") },
+            text = { Text("${call.label}: ${call.number}") },
+            confirmButton = {
+                // Call and Always allow are both confirmations of the same call, so they share the
+                // slot; Cancel sits in the dismiss slot, where a dialog's way out belongs.
+                Row {
+                    TextButton(
+                        onClick = { conversationViewModel.confirmPendingCall(alwaysAllow = false) },
+                    ) {
+                        Text("Call")
+                    }
+                    // The whitelist holds one display name per line, so a name with a line break in
+                    // it would be stored as two broken entries that never match. The call can still
+                    // be made this once.
+                    if (!call.name.contains('\n') && !call.name.contains('\r')) {
+                        TextButton(
+                            onClick = { conversationViewModel.confirmPendingCall(alwaysAllow = true) },
+                        ) {
+                            Text("Always allow")
+                        }
+                    }
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { conversationViewModel.cancelPendingCall() }) {
+                    Text("Cancel")
+                }
+            },
+        )
     }
 }
 
