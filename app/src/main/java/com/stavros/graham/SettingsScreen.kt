@@ -42,6 +42,8 @@ fun SettingsScreen(onSave: () -> Unit) {
     var sonioxVoice by remember { mutableStateOf(settings.sonioxVoice) }
     var symphonyBaseUrl by remember { mutableStateOf(settings.symphonyBaseUrl) }
     var symphonyApiToken by remember { mutableStateOf(settings.symphonyApiToken) }
+    var spotifyClientId by remember { mutableStateOf(settings.spotifyClientId) }
+    var spotifyClientSecret by remember { mutableStateOf(settings.spotifyClientSecret) }
 
     Column(
         modifier = Modifier
@@ -93,6 +95,25 @@ fun SettingsScreen(onSave: () -> Unit) {
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
             // The token can act as the user on the daemon and must not sit readable on screen.
+            visualTransformation = PasswordVisualTransformation(),
+        )
+
+        OutlinedTextField(
+            value = spotifyClientId,
+            onValueChange = { spotifyClientId = it },
+            label = { Text("Spotify client ID") },
+            supportingText = { Text("From a Spotify app's dashboard; play_song needs it to search") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+        )
+
+        OutlinedTextField(
+            value = spotifyClientSecret,
+            onValueChange = { spotifyClientSecret = it },
+            label = { Text("Spotify client secret") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            // The secret buys tokens that act as the app, so it must not sit readable on screen.
             visualTransformation = PasswordVisualTransformation(),
         )
 
@@ -158,6 +179,8 @@ fun SettingsScreen(onSave: () -> Unit) {
                 settings.sonioxVoice = sonioxVoice
                 settings.symphonyBaseUrl = symphonyBaseUrl
                 settings.symphonyApiToken = symphonyApiToken
+                settings.spotifyClientId = spotifyClientId
+                settings.spotifyClientSecret = spotifyClientSecret
                 onSave()
             },
             modifier = Modifier.fillMaxWidth(),

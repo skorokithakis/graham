@@ -8,6 +8,10 @@ import android.os.Handler
 import android.os.Looper
 import android.view.KeyEvent
 import androidx.core.content.IntentCompat
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 
 // Play and Pause are both listed although either one stops the conversation, because the system
 // drops a key whose action is not offered, and what a headset or car sends depends on the state it
@@ -97,7 +101,28 @@ class ConversationMediaSession(
         setActive(true)
     }
 
+    init {
+        count.update { it + 1 }
+    }
+
     fun release() {
         session.release()
+        count.update { it - 1 }
+    }
+
+    companion object {
+        private val count = MutableStateFlow(0)
+
+        /**
+         * How many sessions of this app are alive in the process, which is what a tool that has to
+         * hand a media key to the music app waits to fall to zero.
+         *
+         * Android sends a media key to the last session that played, and this one reports PLAYING
+         * for as long as it exists, so a key sent as the conversation ends would come back here and
+         * stop a conversation that is already over instead of reaching the music app. The screen
+         * releases the session a frame after the state becomes Idle, so the state alone does not
+         * say when the session is really gone.
+         */
+        val liveCount: StateFlow<Int> = count.asStateFlow()
     }
 }

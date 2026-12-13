@@ -32,6 +32,12 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     // the old ending, and the cancelled coroutine has nothing to clean up when it unwinds.
     private var endingWithErrorJob: Job? = null
 
+    // The ending a reply asked for, while it is being carried out. Some endings take as long as a
+    // network call (play_song), so a conversation started meanwhile cancels it: an ending that
+    // outlived its conversation could open another app or add an error bubble to a conversation
+    // whose first question the user is already asking.
+    private var endingJob: Job? = null
+
     // True while an end with an error is in progress. Later failures arriving meanwhile are
     // dropped, since the conversation is already ending; the chat failure is a separate path and
     // keeps its own message and tone.
@@ -83,6 +89,11 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
 
     fun startListening() {
         if (_state.value != ConversationState.Idle) return
+        // A conversation started here takes the phone back from an ending that is still running, so
+        // the ending cannot open another app, or report a failure into this conversation, once its
+        // first question is being asked. An ending never starts a conversation, so it cannot
+        // cancel itself through this.
+        endingJob?.cancel()
         _state.value = ConversationState.Listening
     }
 
@@ -163,7 +174,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     // the main thread rather than awaited: the hangup adds its own message, plays its tone and
     // returns to Idle, and nothing after it needs to wait.
     private fun performEnding(ending: EndingToolCall) {
-        viewModelScope.launch {
+        endingJob = viewModelScope.launch {
             // A Stop between the decision and this launch ends the turn, and the ending belongs to
             // the turn it was asked for, so it must not run after that.
             if (_state.value == ConversationState.Idle) return@launch

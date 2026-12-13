@@ -12,6 +12,8 @@ private const val KEY_SONIOX_REGION = "sonioxRegion"
 private const val KEY_SONIOX_VOICE = "sonioxVoice"
 private const val KEY_SYMPHONY_BASE_URL = "symphonyBaseUrl"
 private const val KEY_SYMPHONY_API_TOKEN = "symphonyApiToken"
+private const val KEY_SPOTIFY_CLIENT_ID = "spotifyClientId"
+private const val KEY_SPOTIFY_CLIENT_SECRET = "spotifyClientSecret"
 
 const val DEFAULT_STAVROBOT_BASE_URL = ""
 const val DEFAULT_API_TOKEN = ""
@@ -25,6 +27,8 @@ const val DEFAULT_SONIOX_REGION = "eu"
 const val DEFAULT_SONIOX_VOICE = "Sebastian"
 const val DEFAULT_SYMPHONY_BASE_URL = ""
 const val DEFAULT_SYMPHONY_API_TOKEN = ""
+const val DEFAULT_SPOTIFY_CLIENT_ID = ""
+const val DEFAULT_SPOTIFY_CLIENT_SECRET = ""
 
 class Settings(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -67,4 +71,13 @@ class Settings(context: Context) {
     var symphonyApiToken: String
         get() = prefs.getString(KEY_SYMPHONY_API_TOKEN, DEFAULT_SYMPHONY_API_TOKEN) ?: DEFAULT_SYMPHONY_API_TOKEN
         set(value) = prefs.edit().putString(KEY_SYMPHONY_API_TOKEN, value).apply()
+
+    var spotifyClientId: String
+        get() = prefs.getString(KEY_SPOTIFY_CLIENT_ID, DEFAULT_SPOTIFY_CLIENT_ID) ?: DEFAULT_SPOTIFY_CLIENT_ID
+        set(value) = prefs.edit().putString(KEY_SPOTIFY_CLIENT_ID, value).apply()
+
+    var spotifyClientSecret: String
+        get() = prefs.getString(KEY_SPOTIFY_CLIENT_SECRET, DEFAULT_SPOTIFY_CLIENT_SECRET)
+            ?: DEFAULT_SPOTIFY_CLIENT_SECRET
+        set(value) = prefs.edit().putString(KEY_SPOTIFY_CLIENT_SECRET, value).apply()
 }

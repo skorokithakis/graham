@@ -1,23 +1,36 @@
 package com.stavros.graham
 
 import android.Manifest
-import android.app.SearchManager
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.location.Location
 import android.location.LocationManager
+import android.media.AudioManager
 import android.net.Uri
 import android.os.CancellationSignal
 import android.provider.AlarmClock
-import android.provider.MediaStore
+import android.util.Base64
+import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
+import org.json.JSONException
 import org.json.JSONObject
+import java.io.IOException
+import java.util.Locale
+import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.math.roundToInt
 
@@ -38,12 +51,37 @@ private const val LOCATION_TIMEOUT_MILLISECONDS = 10_000L
 // timer the user would cancel long before it rings.
 private const val MAXIMUM_TIMER_SECONDS = 86_400
 
+// The wait for the conversation's media session to go away. The screen releases it a frame after
+// the state becomes Idle, so the usual wait is well under a tenth of a second; the limit only
+// matters if the screen never releases it, which leaves the user waiting for music that cannot
+// start.
+private const val MEDIA_KEY_TIMEOUT_MILLISECONDS = 2_000L
+
 // The app is named rather than left to Android's chooser, because the user picked these apps and
 // the phone is being listened to rather than looked at: a chooser would wait for a tap nobody is
 // in a position to make. Naming the package needs no <queries> entry, since the visibility rules
 // only hide what a package lookup would find, not what an explicit start can reach.
 private const val GOOGLE_MAPS_PACKAGE = "com.google.android.apps.maps"
 private const val SPOTIFY_PACKAGE = "com.spotify.music"
+
+// A song lookup is the user's wait after the conversation has ended, so its two requests are
+// bounded at ten seconds each rather than at the two minutes the chat client allows.
+private const val SPOTIFY_TIMEOUT_SECONDS = 10L
+private const val SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
+private const val SPOTIFY_SEARCH_URL = "https://api.spotify.com/v1/search"
+
+// Only a track's link starts playback; the app has no way to check a link before opening it, so it
+// refuses anything else rather than opening a page the user did not ask for.
+private const val SPOTIFY_TRACK_URI_PREFIX = "spotify:track:"
+
+private val SPOTIFY_FORM_MEDIA_TYPE = "application/x-www-form-urlencoded".toMediaType()
+
+private val spotifyHttpClient = OkHttpClient.Builder()
+    .callTimeout(SPOTIFY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
+    // Spotify answers both of these requests directly, and following a redirect would only carry
+    // the request, token included, to a host the credentials were never issued for.
+    .followRedirects(false)
+    .build()
 
 /**
  * One function the bot can call during a chat turn.
@@ -82,7 +120,8 @@ object ChatTools {
         setAlarmTool(context),
         callNumberTool(context, endConversation, onEndingFailure),
         navigateToTool(context, endConversation, onEndingFailure),
-        playMusicTool(context, endConversation, onEndingFailure),
+        resumeMusicTool(context, endConversation, onEndingFailure),
+        playSongTool(context, settings, endConversation, onEndingFailure),
     )
 
     private fun hangUpTool(endConversation: () -> Unit) = ChatTool(
@@ -364,14 +403,57 @@ object ChatTools {
         },
     )
 
-    private fun playMusicTool(
+    private fun resumeMusicTool(
         context: Context,
         endConversation: () -> Unit,
         onEndingFailure: (String) -> Unit,
     ) = ChatTool(
-        name = "play_music",
-        description = VOICE_CONTEXT + "Play music in Spotify. The conversation ends and Spotify " +
-            "starts the music once your reply has been spoken.",
+        name = "resume_music",
+        description = VOICE_CONTEXT + "Resume the music app where it left off. Use it when the user " +
+            "asks to play music, their liked songs or to carry on with what was playing. It " +
+            "continues what the music app played last and cannot pick a song. The conversation " +
+            "ends and the music starts once your reply has been spoken.",
+        parameters = noParameters(),
+        endsConversation = true,
+        run = {
+            // The conversation ends before the key, because the key goes to the last media session
+            // that played and Graham's own session is still registered until the screen releases
+            // it, which would send the key back here.
+            endConversation()
+            // The session goes away a frame after the state becomes Idle, so the key waits for the
+            // count rather than for a fixed delay, which would either slow every resume down or
+            // race the release.
+            val released = withTimeoutOrNull(MEDIA_KEY_TIMEOUT_MILLISECONDS) {
+                ConversationMediaSession.liveCount.first { it == 0 }
+            }
+            val audioManager = context.getSystemService(AudioManager::class.java)
+            val failure = when {
+                released == null ->
+                    "The conversation's media session was still registered, so the music was not resumed."
+                audioManager == null ->
+                    "This phone has no audio service, so the music was not resumed."
+                else -> {
+                    pressPlayKey(audioManager)
+                    null
+                }
+            }
+            if (failure != null) onEndingFailure(failure)
+            ""
+        },
+    )
+
+    private fun playSongTool(
+        context: Context,
+        settings: Settings,
+        endConversation: () -> Unit,
+        onEndingFailure: (String) -> Unit,
+    ) = ChatTool(
+        name = "play_song",
+        description = VOICE_CONTEXT + "Play one song in Spotify. Use it when the user asks for a " +
+            "particular song. It cannot play artists, albums or playlists, so for an artist pick " +
+            "one of their well-known songs or say that it cannot; use resume_music for the user's " +
+            "liked songs or for \"play some music\". The conversation ends and the song starts " +
+            "once your reply has been spoken.",
         parameters = JSONObject()
             .put("type", "object")
             .put(
@@ -382,8 +464,7 @@ object ChatTools {
                         .put("type", "string")
                         .put(
                             "description",
-                            "What the user asked to hear: a song, an artist, an album or a " +
-                                "playlist.",
+                            "The song to play, as a title and artist when the user gave both.",
                         ),
                 ),
             )
@@ -391,30 +472,153 @@ object ChatTools {
         endsConversation = true,
         run = { arguments ->
             // optString would turn a JSON null into the string "null", which Spotify would then
-            // search for.
+            // search for as a song title.
             val query = (arguments.opt("query") as? String)?.trim().orEmpty()
-            // The conversation ends before Spotify opens, because Spotify takes the audio focus
-            // for its playback; ending first is also what keeps that focus change from being read
-            // as a lost conversation.
+            // The conversation ends before the lookup, because the lookup is a wait the user
+            // spends in silence, and Spotify takes the audio focus for the playback anyway.
             endConversation()
-            val failure = if (query.isEmpty()) {
-                "I did not have anything to play."
-            } else {
-                // The play-from-search action is what lets the query pick a song, an artist, an
-                // album or a playlist alike, rather than a media button that needs playback to
-                // have been started first.
-                startApp(
-                    context,
-                    Intent(MediaStore.INTENT_ACTION_MEDIA_PLAY_FROM_SEARCH)
-                        .putExtra(SearchManager.QUERY, query)
-                        .setPackage(SPOTIFY_PACKAGE),
-                    "Spotify is not installed on the phone.",
+            val failure = when {
+                query.isEmpty() -> "I did not have a song to play."
+                settings.spotifyClientId.isBlank() || settings.spotifyClientSecret.isBlank() ->
+                    "The Spotify client ID and client secret are not set in Settings, so the " +
+                        "song was not played."
+                else -> startSpotifySong(
+                    context = context,
+                    clientId = settings.spotifyClientId,
+                    clientSecret = settings.spotifyClientSecret,
+                    query = query,
                 )
             }
             if (failure != null) onEndingFailure(failure)
             ""
         },
     )
+}
+
+// The whole search is the user's wait, and it runs after the conversation has ended with nothing
+// to hear, so one token is fetched per call instead of caching one: a cache would have to outlive
+// the conversation and its expiry, and this tool runs at most once in one.
+private suspend fun startSpotifySong(
+    context: Context,
+    clientId: String,
+    clientSecret: String,
+    query: String,
+): String? =
+    try {
+        val trackUri = withContext(Dispatchers.IO) {
+            findSpotifyTrack(clientId, clientSecret, query)
+        }
+        // Only a track's link starts playback: an artist, album or playlist link with :play opens
+        // that page instead, which is why the search asks for a track.
+        startApp(
+            context,
+            Intent(Intent.ACTION_VIEW, Uri.parse("$trackUri:play")).setPackage(SPOTIFY_PACKAGE),
+            "Spotify is not installed on the phone.",
+        )
+    } catch (exception: IOException) {
+        exception.message ?: "The Spotify request failed."
+    }
+
+private suspend fun findSpotifyTrack(
+    clientId: String,
+    clientSecret: String,
+    query: String,
+): String {
+    val token = requestSpotifyToken(clientId, clientSecret)
+    // The query goes through the URL builder rather than through string concatenation, so a song
+    // title with a space, an ampersand or a quote is encoded rather than breaking the request.
+    val url = SPOTIFY_SEARCH_URL.toHttpUrl().newBuilder()
+        .addQueryParameter("q", query)
+        .addQueryParameter("type", "track")
+        .addQueryParameter("limit", "1")
+        .apply {
+            // A client-credentials token stands for the app rather than for a user, so Spotify has
+            // no country of its own to pick a version of the track from and could hand back one the
+            // user cannot play. The phone's market is the user's country; it is left out when the
+            // locale names none, since an invalid market is a rejected request.
+            val market = Locale.getDefault().country
+            if (market.length == 2) addQueryParameter("market", market)
+        }
+        .build()
+    val request = Request.Builder()
+        .url(url)
+        .header("Authorization", "Bearer $token")
+        .build()
+    return spotifyHttpClient.newCall(request).awaitBody { response ->
+        val body = response.body?.string().orEmpty()
+        if (!response.isSuccessful) throw spotifyFailure(response.code, body)
+        // A query can match nothing at all, which is a song Spotify cannot play rather than a
+        // failed request. A link of another kind is no better: only a track's link starts playback.
+        parseSpotifyTrackUri(body)
+            ?.takeIf { it.startsWith(SPOTIFY_TRACK_URI_PREFIX) }
+            ?: throw IOException("Spotify has no song for \"$query\".")
+    }
+}
+
+private suspend fun requestSpotifyToken(clientId: String, clientSecret: String): String {
+    // The client credentials grant is the one Spotify offers without a user: it lets the app
+    // search on its own account, which is all a lookup by name needs.
+    val credentials = Base64.encodeToString(
+        "$clientId:$clientSecret".toByteArray(),
+        Base64.NO_WRAP,
+    )
+    val request = Request.Builder()
+        .url(SPOTIFY_TOKEN_URL)
+        .header("Authorization", "Basic $credentials")
+        .post("grant_type=client_credentials".toRequestBody(SPOTIFY_FORM_MEDIA_TYPE))
+        .build()
+    return spotifyHttpClient.newCall(request).awaitBody { response ->
+        val body = response.body?.string().orEmpty()
+        if (!response.isSuccessful) throw spotifyFailure(response.code, body)
+        parseSpotifyToken(body) ?: throw IOException("Spotify returned no access token.")
+    }
+}
+
+private fun parseSpotifyToken(body: String): String? =
+    try {
+        // optString would turn a JSON null into the string "null", which would then be sent as the
+        // bearer token.
+        (JSONObject(body).opt("access_token") as? String)?.ifBlank { null }
+    } catch (_: JSONException) {
+        null
+    }
+
+private fun parseSpotifyTrackUri(body: String): String? =
+    try {
+        JSONObject(body)
+            .optJSONObject("tracks")
+            ?.optJSONArray("items")
+            ?.optJSONObject(0)
+            ?.opt("uri") as? String
+    } catch (_: JSONException) {
+        null
+    }
+
+// The Web API reports {"error": {"status": …, "message": …}} and the token endpoint reports
+// {"error": "invalid_client", "error_description": …}; either message tells the user what to fix,
+// where the status code alone does not.
+private fun spotifyFailure(status: Int, body: String): IOException =
+    IOException(spotifyErrorMessage(body) ?: "Spotify returned $status")
+
+private fun spotifyErrorMessage(body: String): String? =
+    try {
+        val json = JSONObject(body)
+        when (val error = json.opt("error")) {
+            // A JSON null in either place would read as the word "null" through optString, which
+            // would be reported to the user in place of the reason Spotify gave.
+            is JSONObject -> (error.opt("message") as? String)?.ifBlank { null }
+            else -> (json.opt("error_description") as? String)?.ifBlank { null }
+                ?: (error as? String)?.ifBlank { null }
+        }
+    } catch (_: JSONException) {
+        null
+    }
+
+// A media key has to arrive as a down and an up event, the way a headset's Play button does,
+// because that is what a media session is given; a lone down event would leave the press open.
+private fun pressPlayKey(audioManager: AudioManager) {
+    audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_DOWN, KeyEvent.KEYCODE_MEDIA_PLAY))
+    audioManager.dispatchMediaKeyEvent(KeyEvent(KeyEvent.ACTION_UP, KeyEvent.KEYCODE_MEDIA_PLAY))
 }
 
 private fun startCall(context: Context, number: String): String? =
