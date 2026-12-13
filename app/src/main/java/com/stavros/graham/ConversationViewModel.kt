@@ -4,6 +4,7 @@ import android.app.Application
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
@@ -12,6 +13,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 class ConversationViewModel(application: Application) : AndroidViewModel(application) {
     private val _state = MutableStateFlow(ConversationState.Idle)
@@ -21,7 +23,9 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     val messages: StateFlow<List<ChatMessage>> = _messages.asStateFlow()
 
     private var nextMessageId = 0
-    private var pendingStop = false
+    // The ending a reply asked for, run once the reply has been spoken. Interrupting the reply
+    // drops it: the user interrupted to talk, so the conversation must go on.
+    private var pendingEnding: EndingToolCall? = null
     // The ending that is in progress, if any. Stop cancels it, and a cancelled job is inactive
     // from the moment cancel() is called, so the guard below releases at once even while the old
     // error tone still plays. That keeps a failure in a new conversation from being dropped behind
@@ -41,7 +45,19 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     private var chatRequestJob: Job? = null
     private val settings = Settings(application)
     private var chatClient = buildChatClient()
-    private var tonesEnabled = settings.tonesEnabled
+    // The tools the bot can call on the phone. The hangup is a callback rather than something the
+    // screen could carry out, because it ends the turn through this view model's own state.
+    private val chatTools = ChatTools.forConversation(
+        context = getApplication<Application>(),
+        settings = settings,
+        endConversation = { performHangup() },
+        onEndingFailure = { message ->
+            // An ending tool runs after the conversation has ended, so its failure cannot go
+            // through endWithError, which does nothing in Idle; it reports itself the same way.
+            addErrorMessage("Error: $message")
+            viewModelScope.launch { playErrorTone(callModeActive = false) }
+        },
+    )
 
     /**
      * Stops the audio the screen owns before the error tone, and returns whether a Bluetooth
@@ -57,13 +73,12 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     var stopAudioForError: (() -> Boolean)? = null
 
     private fun buildChatClient(): ChatClient =
-        ChatClient(serverUrl = settings.serverUrl, bodyTemplate = settings.bodyTemplate)
+        ChatClient(baseUrl = settings.stavrobotBaseUrl, apiToken = settings.apiToken)
 
-    // Rebuilds the ChatClient after settings change so the new URL and template take effect.
+    // Rebuilds the ChatClient after settings change so the new address and token take effect.
     fun reloadSettings() {
         chatClient.shutdown()
         chatClient = buildChatClient()
-        tonesEnabled = settings.tonesEnabled
     }
 
     fun startListening() {
@@ -87,17 +102,26 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             // chat failure is reported: the join waits for the loop's ramp-down and for its track
             // to be released, so the reply, the error tone or the next start tone cannot sound
             // over it or start while it still holds the tone mutex.
-            val waitingToneJob = if (tonesEnabled) launch { TonePlayer.playWaitingTone() } else null
+            val waitingToneJob = if (settings.tonesEnabled) launch { TonePlayer.playWaitingTone() } else null
             try {
-                val response = chatClient.sendMessage(trimmedText)
+                val result = chatClient.sendMessage(trimmedText, chatTools) { text ->
+                    // The loop runs on the IO dispatcher while the conversation's state lives on
+                    // the main thread, and the bubbles have to keep their order with the reply
+                    // that follows them.
+                    withContext(Dispatchers.Main) {
+                        _messages.value = _messages.value + ChatMessage(
+                            id = nextMessageId++,
+                            text = text.trim(),
+                            isUser = false,
+                        )
+                    }
+                }
                 waitingToneJob?.cancelAndJoin()
-                onBotResponse(response)
+                onChatResult(result)
             } catch (exception: Exception) {
-                // ChatClient.sendMessage wraps a blocking call in withContext(Dispatchers.IO),
-                // which checks cancellation only when the call returns normally. A call that fails
-                // after this turn was abandoned therefore arrives here as an ordinary exception;
-                // without this check the abandoned request would add a bubble and could move a
-                // later turn out of Sending. A cancellation here also cancels the tone child.
+                // A cancellation reaches the request itself, but a failure can still race one, and
+                // an abandoned turn must not add a bubble or move a later turn out of Sending. A
+                // cancellation here also cancels the tone child.
                 currentCoroutineContext().ensureActive()
                 waitingToneJob?.cancelAndJoin()
                 if (exception is CancellationException) throw exception
@@ -113,25 +137,38 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         }
     }
 
-    fun onBotResponse(text: String) {
+    private fun onChatResult(result: ChatResult) {
         if (_state.value != ConversationState.Sending) return
-        val trimmedText = text.trim()
-        if (trimmedText.lines().any { it.trim() == "/stop" }) {
-            val remainingText = trimmedText.lines()
-                .filter { it.trim() != "/stop" }
-                .joinToString("\n")
-                .trim()
-            if (remainingText.isNotBlank()) {
-                _messages.value = _messages.value + ChatMessage(id = nextMessageId++, text = remainingText, isUser = false)
-                pendingStop = true
-                _state.value = ConversationState.Speaking
-            } else {
-                performHangup()
-            }
+        val reply = result.reply.trim()
+        if (reply.isNotEmpty()) {
+            _messages.value = _messages.value + ChatMessage(id = nextMessageId++, text = reply, isUser = false)
+        }
+        val ending = result.ending
+        if (ending == null) {
+            // With nothing to speak the turn goes back to listening rather than entering Speaking,
+            // which would read the last bot message: that would be one of the loop's intermediate
+            // bubbles, which are shown but not spoken.
+            _state.value = if (reply.isEmpty()) ConversationState.Listening else ConversationState.Speaking
             return
         }
-        _messages.value = _messages.value + ChatMessage(id = nextMessageId++, text = trimmedText, isUser = false)
-        _state.value = ConversationState.Speaking
+        if (reply.isEmpty()) {
+            performEnding(ending)
+        } else {
+            pendingEnding = ending
+            _state.value = ConversationState.Speaking
+        }
+    }
+
+    // An ending tool runs after the conversation has spoken its last words, so it is launched from
+    // the main thread rather than awaited: the hangup adds its own message, plays its tone and
+    // returns to Idle, and nothing after it needs to wait.
+    private fun performEnding(ending: EndingToolCall) {
+        viewModelScope.launch {
+            // A Stop between the decision and this launch ends the turn, and the ending belongs to
+            // the turn it was asked for, so it must not run after that.
+            if (_state.value == ConversationState.Idle) return@launch
+            ending.tool.run(ending.arguments)
+        }
     }
 
     /**
@@ -171,12 +208,12 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
      *
      * The state is left to [onSpeakingDone], which the screen calls once the playback has ended,
      * so that the recorder, Bluetooth call mode and the start tone all follow the one path that
-     * every finished reply takes. A hangup the reply asked for is cancelled: the user interrupted
-     * the reply to talk, and carrying the hangup out would end the conversation they wanted.
+     * every finished reply takes. An ending the reply asked for is cancelled: the user interrupted
+     * the reply to talk, and carrying the ending out would end the conversation they wanted.
      */
     fun interruptSpeaking() {
         if (_state.value != ConversationState.Speaking) return
-        pendingStop = false
+        pendingEnding = null
     }
 
     fun onSpeakingDone() {
@@ -184,9 +221,10 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         // The error tone is playing and the turn is ending, so a reply whose playback the tone
         // cut short must not take the conversation back to Listening underneath it.
         if (isEndingWithError) return
-        if (pendingStop) {
-            pendingStop = false
-            performHangup()
+        val ending = pendingEnding
+        pendingEnding = null
+        if (ending != null) {
+            performEnding(ending)
         } else {
             _state.value = ConversationState.Listening
         }
@@ -197,17 +235,18 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     // recorder starting, and the stop tone has to end before the blank-transcript start tone and
     // before the recognizer leaves Listening for Sending.
     // callModeActive says whether the headset is in Bluetooth call mode, which decides where the
-    // tone is played.
+    // tone is played. The setting is read on every call, not cached, so that a change the bot makes
+    // by voice takes effect in the conversation that is running.
     suspend fun playStartTone(callModeActive: Boolean) {
-        if (tonesEnabled) TonePlayer.playStartTone(callModeActive)
+        if (settings.tonesEnabled) TonePlayer.playStartTone(callModeActive)
     }
 
     suspend fun playStopTone(callModeActive: Boolean) {
-        if (tonesEnabled) TonePlayer.playStopTone(callModeActive)
+        if (settings.tonesEnabled) TonePlayer.playStopTone(callModeActive)
     }
 
     suspend fun playErrorTone(callModeActive: Boolean) {
-        if (tonesEnabled) TonePlayer.playErrorTone(callModeActive)
+        if (settings.tonesEnabled) TonePlayer.playErrorTone(callModeActive)
     }
 
     private fun performHangup() {
@@ -217,14 +256,14 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             isUser = false,
             isItalic = true,
         )
-        if (tonesEnabled) viewModelScope.launch { TonePlayer.playHangupTone() }
+        if (settings.tonesEnabled) viewModelScope.launch { TonePlayer.playHangupTone() }
         enterIdle()
     }
 
     // Every end of a turn goes through here, so the request of that turn is cancelled in one place
-    // and a late reply or failure cannot be mistaken for the answer of the turn that follows. The
-    // caller can be the request's own coroutine, when the reply asks for a hangup; cancelling a job
-    // does not throw, so that path still reaches the state change below.
+    // and a late reply or failure cannot be mistaken for the answer of the turn that follows.
+    // Cancelling a request that has already returned, or one that is ending with an error, does
+    // nothing, so every path can call this.
     private fun enterIdle() {
         chatRequestJob?.cancel()
         _state.value = ConversationState.Idle
@@ -241,9 +280,9 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         // Idle after a later Start. Entering Idle here leaves the conversation clean either way.
         endingWithErrorJob?.cancel()
         enterIdle()
-        // A hangup that a reply asked for and that was never spoken is not carried into the next
+        // An ending that a reply asked for and that was never spoken is not carried into the next
         // conversation, where its first reply would end it.
-        pendingStop = false
+        pendingEnding = null
     }
 
     /**
@@ -264,8 +303,8 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
             val callModeActive = stopAudioForError?.invoke() ?: false
             addErrorMessage(message)
             playErrorTone(callModeActive)
-            // A hangup the reply asked for is moot when the reply is being abandoned.
-            pendingStop = false
+            // An ending the reply asked for is moot when the reply is being abandoned.
+            pendingEnding = null
             enterIdle()
         }
     }

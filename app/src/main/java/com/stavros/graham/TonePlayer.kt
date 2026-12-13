@@ -217,7 +217,7 @@ object TonePlayer {
         play(generateSine(frequencyHz = 660.0, durationMs = 200, amplitude = TONE_AMPLITUDE), "Stop tone", callModeActive)
     }
 
-    // Descending tone played on /stop to signal end of conversation, distinct from the turn tones.
+    // Descending tone that marks the conversation being hung up, distinct from the turn tones.
     // It always plays as media: it sounds when Listening has ended and the headset is back in
     // media mode, and routing it as communication then would send it to the earpiece.
     suspend fun playHangupTone() {

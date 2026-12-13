@@ -33,8 +33,8 @@ fun SettingsScreen(onSave: () -> Unit) {
     val context = LocalContext.current
     val settings = remember { Settings(context) }
 
-    var serverUrl by remember { mutableStateOf(settings.serverUrl) }
-    var bodyTemplate by remember { mutableStateOf(settings.bodyTemplate) }
+    var stavrobotBaseUrl by remember { mutableStateOf(settings.stavrobotBaseUrl) }
+    var apiToken by remember { mutableStateOf(settings.apiToken) }
     var ttsSpeed by remember { mutableFloatStateOf(settings.ttsSpeed) }
     var tonesEnabled by remember { mutableStateOf(settings.tonesEnabled) }
     var sonioxApiKey by remember { mutableStateOf(settings.sonioxApiKey) }
@@ -59,19 +59,22 @@ fun SettingsScreen(onSave: () -> Unit) {
         )
 
         OutlinedTextField(
-            value = serverUrl,
-            onValueChange = { serverUrl = it },
-            label = { Text("Server URL") },
+            value = stavrobotBaseUrl,
+            onValueChange = { stavrobotBaseUrl = it },
+            label = { Text("Stavrobot base URL") },
+            supportingText = { Text("The bot's public address; the app adds /v1/chat/completions") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
         )
 
         OutlinedTextField(
-            value = bodyTemplate,
-            onValueChange = { bodyTemplate = it },
-            label = { Text("Body template") },
+            value = apiToken,
+            onValueChange = { apiToken = it },
+            label = { Text("API token") },
             modifier = Modifier.fillMaxWidth(),
-            minLines = 3,
+            singleLine = true,
+            // The token lets the app act as the user on the bot and must not sit readable on screen.
+            visualTransformation = PasswordVisualTransformation(),
         )
 
         OutlinedTextField(
@@ -146,8 +149,8 @@ fun SettingsScreen(onSave: () -> Unit) {
 
         Button(
             onClick = {
-                settings.serverUrl = serverUrl
-                settings.bodyTemplate = bodyTemplate
+                settings.stavrobotBaseUrl = stavrobotBaseUrl
+                settings.apiToken = apiToken
                 settings.ttsSpeed = ttsSpeed
                 settings.tonesEnabled = tonesEnabled
                 settings.sonioxApiKey = sonioxApiKey
@@ -157,7 +160,6 @@ fun SettingsScreen(onSave: () -> Unit) {
                 settings.symphonyApiToken = symphonyApiToken
                 onSave()
             },
-            enabled = serverUrl.isNotEmpty() && bodyTemplate.isNotEmpty(),
             modifier = Modifier.fillMaxWidth(),
         ) {
             Text("Save")

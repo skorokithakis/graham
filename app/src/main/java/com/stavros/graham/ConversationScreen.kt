@@ -141,6 +141,9 @@ fun ConversationScreen(
             onHeadsetDisconnected = {
                 conversationViewModel.endWithError("Error: The headset was disconnected")
             },
+            // Only chat mode's tools read the position, so only its foreground service claims the
+            // location type.
+            allowLocation = true,
         )
     }
 
@@ -288,8 +291,9 @@ fun ConversationScreen(
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { results ->
-        // BLUETOOTH_CONNECT is optional — SCO falls back to the built-in mic if denied.
-        // The conversation only requires RECORD_AUDIO.
+        // RECORD_AUDIO is the only permission a conversation needs. The location and phone
+        // permissions are for the bot's tools, and BLUETOOTH_CONNECT only decides where the sound
+        // goes, so any of those being denied still starts the conversation.
         if (results[Manifest.permission.RECORD_AUDIO] == true) {
             conversationViewModel.startListening()
         } else {
@@ -300,6 +304,9 @@ fun ConversationScreen(
     val startConversation = {
         val permissions = buildList {
             add(Manifest.permission.RECORD_AUDIO)
+            add(Manifest.permission.ACCESS_FINE_LOCATION)
+            add(Manifest.permission.ACCESS_COARSE_LOCATION)
+            add(Manifest.permission.CALL_PHONE)
             // BLUETOOTH_CONNECT is a runtime permission only on API 31+.
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                 add(Manifest.permission.BLUETOOTH_CONNECT)

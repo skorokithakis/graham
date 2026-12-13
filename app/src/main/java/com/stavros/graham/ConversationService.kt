@@ -6,9 +6,11 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.Service
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
 import android.os.IBinder
 import android.util.Log
+import androidx.core.content.ContextCompat
 
 private const val TAG = "ConversationService"
 private const val CHANNEL_ID = "conversation_channel"
@@ -26,6 +28,10 @@ class ConversationService : Service() {
         // Each voice mode names itself in the notification, so that a phone that is left waiting
         // does not claim a conversation is running.
         const val EXTRA_NOTIFICATION_TEXT = "notificationText"
+
+        // Only chat mode has tools that read the position, so only its sessions ask the service
+        // for the location foreground type.
+        const val EXTRA_ALLOW_LOCATION = "allowLocation"
     }
 
     override fun onCreate() {
@@ -53,7 +59,26 @@ class ConversationService : Service() {
             .setOngoing(true)
             .build()
 
-        startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        // Android 14 throws when a service starts with a foreground type whose permission was not
+        // granted, so the location type is only claimed when the app may actually read a position.
+        val hasLocationPermission =
+            ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_FINE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED ||
+                ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_COARSE_LOCATION) ==
+                PackageManager.PERMISSION_GRANTED
+        val allowLocation = intent?.getBooleanExtra(EXTRA_ALLOW_LOCATION, false) ?: false
+        val serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
+            if (allowLocation && hasLocationPermission) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0
+        try {
+            startForeground(NOTIFICATION_ID, notification, serviceType)
+        } catch (_: SecurityException) {
+            // Android 14 also refuses the location type when the app has no while-in-use access to
+            // location at that moment, for example on a start from the background. A conversation
+            // with no microphone is worse than one whose get_location tool fails, so the service
+            // starts with the microphone alone and the tool reports its own error.
+            Log.w(TAG, "Location foreground type refused; starting with the microphone only")
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+        }
         return START_NOT_STICKY
     }
 

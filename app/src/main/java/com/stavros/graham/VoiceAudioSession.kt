@@ -56,6 +56,9 @@ private val HEADSET_OUTPUT_TYPES = setOf(
  * removed, after the call mode request has been withdrawn.
  * @param notificationText what the foreground service's notification says, so that each voice mode
  * can name itself. Chat mode takes the default.
+ * @param allowLocation true when the voice mode has a tool that reads the phone's position, which
+ * is chat mode only. The foreground service then claims the location type, so the position stays
+ * readable after the screen goes off; Symphony mode leaves it off and its start never asks for it.
  * @param sonioxContext what the transcription model is told to expect of the audio, or null when
  * the voice mode has nothing to add. It is fixed for the session, because the recognizer lives as
  * long as it does.
@@ -71,6 +74,7 @@ class VoiceAudioSession(
     private val onAudioFocusLost: () -> Unit,
     private val onHeadsetDisconnected: () -> Unit,
     private val notificationText: String = DEFAULT_NOTIFICATION_TEXT,
+    private val allowLocation: Boolean = false,
     sonioxContext: SonioxContext? = null,
 ) {
     companion object {
@@ -178,6 +182,7 @@ class VoiceAudioSession(
         if (isServiceStarted) return true
         val intent = Intent(context, ConversationService::class.java)
             .putExtra(ConversationService.EXTRA_NOTIFICATION_TEXT, notificationText)
+            .putExtra(ConversationService.EXTRA_ALLOW_LOCATION, allowLocation)
         // The exception class exists only from Android 12, so it is only named in a call made there.
         val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             startServiceOnAndroid12(intent)
