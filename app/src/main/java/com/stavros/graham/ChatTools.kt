@@ -32,6 +32,7 @@ import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
+import java.text.Normalizer
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -61,6 +62,15 @@ private const val MINIMUM_CONTACT_QUERY_LENGTH = 4
 // A name list is spoken to the user by the bot's next reply, and a long one would take longer to
 // read than the question it asks: past this many, the bot asks for a more specific name instead.
 private const val MAXIMUM_LISTED_CONTACTS = 10
+
+// Words are split on anything that is not a letter or a digit, because display names carry hyphens,
+// apostrophes and commas ("Anna-Lena Smith", "Anna O'Neill"), and splitting on spaces alone would
+// leave those words unsearchable after their first name.
+private val WORD_SEPARATOR = Regex("[^\\p{L}\\p{Nd}]+")
+
+// The marks of a decomposed character: NFD splits "é" into "e" and an accent, and the accent is what
+// has to go for the two spellings of a name to compare equal.
+private val COMBINING_MARKS = Regex("\\p{M}+")
 
 // The wait for the conversation's media session to go away. The screen releases it a frame after
 // the state becomes Idle, so the usual wait is well under a tenth of a second; the limit only
@@ -749,9 +759,18 @@ private fun contactCheck(
     if (!context.hasPermission(Manifest.permission.READ_CONTACTS)) {
         return ToolCheck(rejection = "The contacts permission is not granted, so no call was made.")
     }
+    // A name of nothing but accent marks or spaces has no characters left to match on, and would
+    // otherwise begin every name in the address book.
+    val comparableQuery = comparableName(name)
+    if (comparableQuery.isEmpty()) {
+        return ToolCheck(
+            rejection = "No name was given to look up as a contact; ask the user for the " +
+                "contact's name.",
+        )
+    }
     val matches = matchingContacts(contactsWithNumbers(context), name)
-    if (name.length < MINIMUM_CONTACT_QUERY_LENGTH &&
-        matches.none { it.displayName.equals(name, ignoreCase = true) }
+    if (comparableQuery.length < MINIMUM_CONTACT_QUERY_LENGTH &&
+        matches.none { comparableName(it.displayName) == comparableQuery }
     ) {
         return ToolCheck(
             rejection = "\"$name\" is too short to look up as a contact; ask the user for the " +
@@ -767,8 +786,8 @@ private fun contactCheck(
         }
         // The bot sends a name and nothing else, so several contacts with that name cannot be told
         // apart: dialling one of them could reach the wrong person. A name that differs only in
-        // case is no help either, since it is said the same way.
-        matches.all { it.displayName.equals(matches[0].displayName, ignoreCase = true) } -> {
+        // case or in accents is no help either, since it is said the same way.
+        matches.all { comparableName(it.displayName) == comparableName(matches[0].displayName) } -> {
             val sharedName = matches[0].displayName
             ToolCheck(
                 rejection = "${matches.size} contacts share the name \"$sharedName\" and cannot " +
@@ -829,16 +848,30 @@ private fun severalContactsResult(matches: List<Contact>): String {
     }
 }
 
-// A contact matches when the query begins its display name or any word of it, so "Anna" finds "Anna
-// Smith" and "Annabel Jones" but not "Joanna". A name typed in full wins over the contacts that
-// merely begin with it, because that is the one the user meant.
+// A contact matches when its display name, or any word of it, begins with the query, so "Anna"
+// finds "Anna Smith" and "Annabel Jones" but not "Joanna". A name typed in full wins over the
+// contacts that merely begin with it, because that is the one the user meant.
 private fun matchingContacts(contacts: List<Contact>, query: String): List<Contact> {
+    val comparableQuery = comparableName(query)
     val matching = contacts.filter { contact ->
-        contact.displayName.startsWith(query, ignoreCase = true) ||
-            contact.displayName.split(' ').any { it.startsWith(query, ignoreCase = true) }
+        val name = comparableName(contact.displayName)
+        name.startsWith(comparableQuery) ||
+            name.split(WORD_SEPARATOR).any { it.startsWith(comparableQuery) }
     }
-    return matching.filter { it.displayName.equals(query, ignoreCase = true) }.ifEmpty { matching }
+    return matching.filter { comparableName(it.displayName) == comparableQuery }.ifEmpty { matching }
 }
+
+// The bot sends a name as it was heard and Soniox writes what it hears, while Contacts holds it as
+// it was written, so the same name can arrive as "Jose" for "José". Dropping accents and case from
+// both sides leaves two spellings of a name indistinguishable here, which is why contacts whose
+// names differ only in accents are refused as sharing one name rather than offered as a choice.
+private fun comparableName(name: String): String =
+    Normalizer.normalize(name, Normalizer.Form.NFD)
+        .replace(COMBINING_MARKS, "")
+        .lowercase()
+        // Java lowercases a word-final Σ to ς, and a query that is only the start of a name ends its
+        // word early: without this, "ΜΑΡΙΣ" would no longer begin "Μαρίσσα".
+        .replace('ς', 'σ')
 
 // Only the phone table is read, because a contact without a number cannot be called and its rows are
 // the numbers themselves. The rows are grouped by contact ID rather than by display name, because
