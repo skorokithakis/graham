@@ -98,7 +98,9 @@ class SpeechRecognizer(
         val sileroConfig = SileroVadModelConfig()
         sileroConfig.model = File(modelDir, VAD_MODEL_FILE).absolutePath
         sileroConfig.threshold = 0.5f
-        sileroConfig.minSilenceDuration = 0.5f
+        // The user found 0.5 seconds too short: it ended his turn while he paused mid-sentence. He
+        // chose 1.5 seconds, accepting that every turn ends that much later after he stops talking.
+        sileroConfig.minSilenceDuration = 1.5f
         sileroConfig.minSpeechDuration = 0.25f
         sileroConfig.windowSize = VAD_WINDOW_SIZE
         sileroConfig.maxSpeechDuration = 30.0f
