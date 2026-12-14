@@ -157,6 +157,7 @@ object ChatTools {
         endConversation: () -> Unit,
         onEndingFailure: (String) -> Unit,
         onPendingCall: (PendingCall) -> Unit,
+        onSymphonyRequested: () -> Unit,
     ): List<ChatTool> = listOf(
         hangUpTool(endConversation),
         setSpeechSpeedTool(settings),
@@ -169,6 +170,7 @@ object ChatTools {
         navigateToTool(context, endConversation, onEndingFailure),
         resumeMusicTool(context, endConversation, onEndingFailure),
         playSongTool(context, settings, endConversation, onEndingFailure),
+        startSymphonyTool(settings, endConversation, onSymphonyRequested),
     )
 
     private fun hangUpTool(endConversation: () -> Unit) = ChatTool(
@@ -593,6 +595,40 @@ object ChatTools {
                 )
             }
             if (failure != null) onEndingFailure(failure)
+            ""
+        },
+    )
+
+    private fun startSymphonyTool(
+        settings: Settings,
+        endConversation: () -> Unit,
+        onSymphonyRequested: () -> Unit,
+    ) = ChatTool(
+        name = "start_symphony",
+        description = VOICE_CONTEXT + "Switch to Symphony mode, which reads the replies of the " +
+            "tickets that need input. Use it when the user asks to switch to Symphony mode. The " +
+            "conversation ends and Symphony mode starts once your reply has been spoken.",
+        parameters = noParameters(),
+        endsConversation = true,
+        // Symphony's own start reads the same two settings and reports the same thing when they are
+        // missing, so the check is here rather than after the reply: a mode that cannot start is a
+        // question back to the user, not the end of the conversation.
+        check = {
+            if (settings.symphonyBaseUrl.isBlank() || settings.symphonyApiToken.isBlank()) {
+                ToolCheck(
+                    rejection = "Symphony is not set up: the base URL and API token are not set in " +
+                        "Settings, so Symphony mode was not started. Ask the user to set them there.",
+                )
+            } else {
+                ToolCheck()
+            }
+        },
+        run = {
+            // The request is recorded before the conversation ends, so the Idle the hangup leaves
+            // is the one that carries it out: the chat's screen switches to Symphony there, after
+            // it has released the foreground service the two modes share.
+            onSymphonyRequested()
+            endConversation()
             ""
         },
     )

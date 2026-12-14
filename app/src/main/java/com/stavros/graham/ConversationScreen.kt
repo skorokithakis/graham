@@ -287,6 +287,13 @@ fun ConversationScreen(
                 sonioxTts.stopPlayback()
                 sonioxTts.closeConnection()
                 voiceAudioSession.releaseAudio()
+                // A reply that asked to switch to Symphony is honoured only here, once the chat's
+                // own service, call mode and audio focus are released: both modes share the one
+                // foreground service, and Symphony's start would otherwise race this release's
+                // stopService.
+                if (conversationViewModel.consumeStartSymphonyRequest()) {
+                    onStartSymphony()
+                }
             }
         }
     }

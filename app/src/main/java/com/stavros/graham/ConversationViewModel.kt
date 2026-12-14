@@ -52,6 +52,13 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
     // whose first question the user is already asking.
     private var endingJob: Job? = null
 
+    // A reply that asked for Symphony mode. The switch is not made here but by the chat screen's
+    // Idle effect, after the chat has released its audio, because both modes share one foreground
+    // service: starting Symphony any earlier would race the chat's stopService against Symphony's
+    // startForegroundService. A new conversation and a Stop clear it, so a request that outlived
+    // the reply it came with cannot open Symphony later.
+    private var startSymphonyAfterEnding = false
+
     // True while an end with an error is in progress. Later failures arriving meanwhile are
     // dropped, since the conversation is already ending; the chat failure is a separate path and
     // keeps its own message and tone.
@@ -73,6 +80,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         endConversation = { performHangup() },
         onEndingFailure = { message -> reportEndingFailure(message) },
         onPendingCall = { pending -> _pendingCall.value = pending },
+        onSymphonyRequested = { startSymphonyAfterEnding = true },
     )
 
     // An ending tool runs after the conversation has ended, so its failure cannot go through
@@ -113,6 +121,7 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         // cancel itself through this.
         endingJob?.cancel()
         _pendingCall.value = null
+        startSymphonyAfterEnding = false
         _state.value = ConversationState.Listening
     }
 
@@ -325,6 +334,18 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         _messages.value = emptyList()
     }
 
+    /**
+     * Whether the conversation that has just ended asked for Symphony mode, clearing the request so
+     * that it is honoured once. The chat screen asks this from its Idle effect, after it has
+     * released the chat's audio: Symphony starts a foreground service of its own, so the two starts
+     * cannot be left to race.
+     */
+    fun consumeStartSymphonyRequest(): Boolean {
+        val requested = startSymphonyAfterEnding
+        startSymphonyAfterEnding = false
+        return requested
+    }
+
     fun stopConversation() {
         // A Stop while the error tone still plays has to end that ending too. Cancelling it makes
         // isEndingWithError false at once, so a failure in the next conversation is not dropped
@@ -335,6 +356,9 @@ class ConversationViewModel(application: Application) : AndroidViewModel(applica
         // An ending that a reply asked for and that was never spoken is not carried into the next
         // conversation, where its first reply would end it.
         pendingEnding = null
+        // Nor is a switch to Symphony, which would take the screen away from the conversation the
+        // user has just started again.
+        startSymphonyAfterEnding = false
     }
 
     /**
