@@ -18,6 +18,7 @@ private const val KEY_SPOTIFY_CLIENT_ID = "spotifyClientId"
 private const val KEY_SPOTIFY_CLIENT_SECRET = "spotifyClientSecret"
 private const val KEY_CALL_CONTACT_WHITELIST = "callContactWhitelist"
 private const val KEY_LIVE_SYSTEM_INSTRUCTION = "liveSystemInstruction"
+private const val KEY_LIVE_SPEECH_SPEED = "liveSpeechSpeed"
 
 const val DEFAULT_STAVROBOT_BASE_URL = ""
 const val DEFAULT_API_TOKEN = ""
@@ -25,6 +26,10 @@ const val DEFAULT_TTS_SPEED = 1.3f
 // The slowest and fastest speaking rates Soniox synthesizes at.
 const val MINIMUM_TTS_SPEED = 0.7f
 const val MAXIMUM_TTS_SPEED = 1.3f
+// Gemini Live takes no speaking rate, so Live mode changes the speed of its own playback.
+const val DEFAULT_LIVE_SPEECH_SPEED = 1.2f
+const val MINIMUM_LIVE_SPEECH_SPEED = 0.8f
+const val MAXIMUM_LIVE_SPEECH_SPEED = 1.5f
 const val DEFAULT_TONES_ENABLED = true
 const val DEFAULT_SONIOX_API_KEY = ""
 const val DEFAULT_SONIOX_REGION = "eu"
@@ -71,6 +76,11 @@ class Settings(context: Context) {
         // is enforced on every read.
         get() = prefs.getFloat(KEY_TTS_SPEED, DEFAULT_TTS_SPEED).coerceIn(MINIMUM_TTS_SPEED, MAXIMUM_TTS_SPEED)
         set(value) = prefs.edit().putFloat(KEY_TTS_SPEED, value).apply()
+
+    var liveSpeechSpeed: Float
+        get() = prefs.getFloat(KEY_LIVE_SPEECH_SPEED, DEFAULT_LIVE_SPEECH_SPEED)
+            .coerceIn(MINIMUM_LIVE_SPEECH_SPEED, MAXIMUM_LIVE_SPEECH_SPEED)
+        set(value) = prefs.edit().putFloat(KEY_LIVE_SPEECH_SPEED, value).apply()
 
     var tonesEnabled: Boolean
         get() = prefs.getBoolean(KEY_TONES_ENABLED, DEFAULT_TONES_ENABLED)

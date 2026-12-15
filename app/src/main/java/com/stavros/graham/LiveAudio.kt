@@ -6,8 +6,10 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.media.PlaybackParams
 import android.os.SystemClock
 import android.util.Log
+import kotlin.math.ceil
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -53,8 +55,15 @@ private const val PLAYER_BUFFER_MILLISECONDS = 120
 private const val WRITE_SLICE_MILLISECONDS = 10
 private const val WRITE_SLICE_BYTES = PLAYER_SAMPLE_RATE * BYTES_PER_SAMPLE * WRITE_SLICE_MILLISECONDS / 1000
 
+// AudioTrack rejects a byte buffer size that is not a whole number of frames, and scaling a byte
+// count by a speed produces fractions.
+private fun frameAlignedBytes(bytes: Int): Int =
+    (bytes + BYTES_PER_SAMPLE - 1) / BYTES_PER_SAMPLE * BYTES_PER_SAMPLE
+
 // How long a drain waits for the playback head to move before it gives up. The track does not always
 // report the end of its buffer, as in the other modes' playback; the caller also has its own limit.
+// The head counts source frames consumed by the server at the playback speed, so it keeps moving
+// while the answer plays at any speed and this real-time stall check needs no scaling.
 private const val DRAIN_PROGRESS_TIMEOUT_MILLISECONDS = 1_000L
 
 /**
@@ -197,10 +206,15 @@ class LiveAudioRecorder(
  * to do is done by the one coroutine that reads the queue, so the track is never released or
  * flushed by a thread that is writing to it.
  *
- * @param onError called on the main thread when the track could not be opened or refused audio, at
- * which point nothing more is played.
+ * @param speechSpeed the PlaybackParams speed of the answer, with pitch kept at 1.0 so the voice
+ * keeps its pitch; the Gemini Live API has no speaking-rate setting of its own.
+ * @param onError called on the main thread when the track could not be opened or refused audio or
+ * the speech speed, at which point nothing more is played.
  */
-class LiveAudioPlayer(private val onError: (String) -> Unit) {
+class LiveAudioPlayer(
+    private val speechSpeed: Float,
+    private val onError: (String) -> Unit,
+) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     // The queue and the coroutine of the playback in progress, or null when none is. Live mode can be
@@ -284,8 +298,11 @@ class LiveAudioPlayer(private val onError: (String) -> Unit) {
             AudioFormat.CHANNEL_OUT_MONO,
             AudioFormat.ENCODING_PCM_16BIT,
         )
+        // The platform refuses a speed above 1.0 unless the buffer holds more than the speed times
+        // the minimum buffer size, because the timestretcher needs that much source audio queued.
         val bufferSize = maxOf(
             minBufferSize,
+            frameAlignedBytes(ceil(minBufferSize * speechSpeed).toInt()),
             PLAYER_SAMPLE_RATE * BYTES_PER_SAMPLE * PLAYER_BUFFER_MILLISECONDS / 1000,
         )
         val track = AudioTrack.Builder()
@@ -309,6 +326,15 @@ class LiveAudioPlayer(private val onError: (String) -> Unit) {
         if (track.state != AudioTrack.STATE_INITIALIZED) {
             track.release()
             withContext(Dispatchers.Main) { onError("The audio output failed to initialize") }
+            return
+        }
+
+        try {
+            track.setPlaybackParams(PlaybackParams().setSpeed(speechSpeed).setPitch(1.0f))
+        } catch (exception: IllegalArgumentException) {
+            Log.w(TAG, "The audio output refused the speech speed $speechSpeed", exception)
+            track.release()
+            withContext(Dispatchers.Main) { onError("The audio output refused the speech speed") }
             return
         }
 
@@ -400,8 +426,10 @@ class LiveAudioPlayer(private val onError: (String) -> Unit) {
 
     // Waits until the track has presented the queued audio. The streaming track only plays a short
     // tail once it holds a buffer's worth again, as in the other modes' playback, so a buffer of
-    // silence is written to push the last of the answer out before the head is watched. Returns
-    // false when the track refused that silence.
+    // silence is written to push the last of the answer out before the head is watched. The
+    // playback head counts source frames consumed by the server, so the target is still the frames
+    // written whatever the speech speed, and the wait lasts as long as the answer takes to play at
+    // that speed. Returns false when the track refused that silence.
     private suspend fun drainPlayback(
         track: AudioTrack,
         bufferSize: Int,
@@ -409,7 +437,10 @@ class LiveAudioPlayer(private val onError: (String) -> Unit) {
         writtenFrames: Long,
     ): Boolean {
         if (writtenFrames == 0L) return true
-        val silenceFrames = writeChunk(track, ByteArray(bufferSize))
+        // The padding is source audio, so at a speed above 1.0 the same buffer would last less real
+        // time. Scaling it by the speed keeps the real-time padding before the ending the same.
+        val silenceBytes = frameAlignedBytes(ceil(bufferSize * speechSpeed).toInt())
+        val silenceFrames = writeChunk(track, ByteArray(silenceBytes))
         if (silenceFrames < 0) return false
         val targetFrames = headBaseFrames + writtenFrames + silenceFrames
         var previousPosition = track.headPositionFrames()

@@ -25,6 +25,15 @@ private val HEADSET_OUTPUT_TYPES = setOf(
     AudioDeviceInfo.TYPE_USB_HEADSET,
 )
 
+// The wired outputs the Live speakerphone selection leaves alone: their headset already carries
+// the communication route, and choosing the speaker would take the answer off it.
+private val WIRED_OUTPUT_TYPES = setOf(
+    AudioDeviceInfo.TYPE_WIRED_HEADSET,
+    AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
+    AudioDeviceInfo.TYPE_USB_HEADSET,
+    AudioDeviceInfo.TYPE_USB_DEVICE,
+)
+
 /**
  * The audio stack of a voice session: audio focus, Bluetooth call mode, the microphone and the
  * foreground service that keeps the microphone available while the app is in the background.
@@ -129,6 +138,10 @@ class VoiceAudioSession(
     // True from the moment this session started the foreground service until releaseAudio() stops
     // it, so that only one start per session reaches the service.
     private var isServiceStarted = false
+
+    // True when enterLive() selected the built-in speaker as the communication device, so that
+    // releaseAudio() clears only a selection this session made.
+    private var isSpeakerphoneSelected = false
 
     // Registered by attach(), so that the lifetime is the screen's and a composition that is
     // discarded before it is committed never registers. The registration reports the devices
@@ -276,6 +289,12 @@ class VoiceAudioSession(
             scoManager.stop(audioManager)
             return false
         }
+        // Live mode plays Gemini's answer as call audio so the echo canceller subtracts it from
+        // the open microphone, and call audio goes to the earpiece unless a communication device
+        // is chosen. With no Bluetooth call mode to carry the sound, and no wired headset to
+        // prefer, the answer belongs on the loudspeaker. Chat and Symphony replies are media and
+        // need no selection.
+        if (!scoManager.isCallModeRequested) selectSpeakerphoneIfNoWiredHeadset()
         return true
     }
 
@@ -325,6 +344,7 @@ class VoiceAudioSession(
      */
     fun releaseAudio() {
         generation++
+        clearSpeakerphoneSelection()
         abandonAudioFocus()
         // Only the session that started the service may stop it: chat, Live and Symphony share the
         // one foreground service, and a session that never started it must not stop another mode's.
@@ -342,6 +362,35 @@ class VoiceAudioSession(
         releaseAudio()
         scoManager.destroy()
         speechRecognizer.destroy()
+    }
+
+    private fun selectSpeakerphoneIfNoWiredHeadset() {
+        val hasWiredHeadset = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            .any { it.type in WIRED_OUTPUT_TYPES }
+        if (hasWiredHeadset) return
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            val speaker = audioManager.availableCommunicationDevices
+                .firstOrNull { it.type == AudioDeviceInfo.TYPE_BUILTIN_SPEAKER }
+            if (speaker == null) return
+            if (audioManager.setCommunicationDevice(speaker)) {
+                isSpeakerphoneSelected = true
+            }
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = true
+            isSpeakerphoneSelected = true
+        }
+    }
+
+    private fun clearSpeakerphoneSelection() {
+        if (!isSpeakerphoneSelected) return
+        isSpeakerphoneSelected = false
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            audioManager.clearCommunicationDevice()
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.isSpeakerphoneOn = false
+        }
     }
 
     private fun abandonAudioFocus() {

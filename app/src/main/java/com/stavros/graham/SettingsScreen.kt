@@ -44,6 +44,7 @@ fun SettingsScreen(onSave: () -> Unit) {
     var geminiApiKey by remember { mutableStateOf(settings.geminiApiKey) }
     var geminiVoice by remember { mutableStateOf(settings.geminiVoice) }
     var liveSystemInstruction by remember { mutableStateOf(settings.liveSystemInstruction) }
+    var liveSpeechSpeed by remember { mutableFloatStateOf(settings.liveSpeechSpeed) }
     var symphonyBaseUrl by remember { mutableStateOf(settings.symphonyBaseUrl) }
     var symphonyApiToken by remember { mutableStateOf(settings.symphonyApiToken) }
     var spotifyClientId by remember { mutableStateOf(settings.spotifyClientId) }
@@ -175,6 +176,19 @@ fun SettingsScreen(onSave: () -> Unit) {
             Text("Reset to default")
         }
 
+        Text(text = "Live speech speed: ${"%.2f".format(liveSpeechSpeed)}x")
+        Slider(
+            value = liveSpeechSpeed,
+            onValueChange = { raw ->
+                val steps = ((raw - MINIMUM_LIVE_SPEECH_SPEED) / 0.05f).roundToInt()
+                liveSpeechSpeed = MINIMUM_LIVE_SPEECH_SPEED + steps * 0.05f
+            },
+            valueRange = MINIMUM_LIVE_SPEECH_SPEED..MAXIMUM_LIVE_SPEECH_SPEED,
+            // 13 internal steps = 14 positions of 0.05 across the 0.8–1.5 range.
+            steps = 13,
+            modifier = Modifier.fillMaxWidth(),
+        )
+
         SectionHeading("Symphony")
 
         OutlinedTextField(
@@ -243,6 +257,7 @@ fun SettingsScreen(onSave: () -> Unit) {
                 settings.geminiApiKey = geminiApiKey
                 settings.geminiVoice = geminiVoice
                 settings.liveSystemInstruction = liveSystemInstruction
+                settings.liveSpeechSpeed = liveSpeechSpeed
                 settings.symphonyBaseUrl = symphonyBaseUrl
                 settings.symphonyApiToken = symphonyApiToken
                 settings.spotifyClientId = spotifyClientId

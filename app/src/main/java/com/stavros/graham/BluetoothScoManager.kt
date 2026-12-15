@@ -43,6 +43,12 @@ class BluetoothScoManager(private val context: Context) {
     var isCallModeConfirmed = false
         private set
 
+    // True once a Bluetooth communication device has been selected and until stop() withdraws it,
+    // including when the wait for the SCO link timed out: a headset that is still switching must
+    // not be replaced by the speakerphone just because the link was slow.
+    val isCallModeRequested: Boolean
+        get() = isRequestOutstanding
+
     // Most recent SCO audio state broadcast by the system, or null until the first one arrives
     // and again after stop() withdrew a request. The broadcast is sticky, so the first one reports
     // the state as it is right now. Read on the main thread by the wait in start(), written on the

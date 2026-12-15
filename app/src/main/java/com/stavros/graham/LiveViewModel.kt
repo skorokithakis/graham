@@ -116,6 +116,8 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
     val rmsLevel: StateFlow<Float> = _rmsLevel.asStateFlow()
 
     private var runGeneration = 0
+    // Read from Settings when a conversation starts, as the player and the ending timeout use it.
+    private var liveSpeechSpeed = DEFAULT_LIVE_SPEECH_SPEED
     private var startJob: Job? = null
     private var session: VoiceAudioSession? = null
     private var mediaSession: ConversationMediaSession? = null
@@ -170,6 +172,7 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
         _rmsLevel.value = 0f
         currentInputMessageId = null
         currentOutputMessageId = null
+        liveSpeechSpeed = settings.liveSpeechSpeed
 
         val newSession = VoiceAudioSession(
             context = context,
@@ -222,7 +225,7 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
             if (isEndingWithError || _state.value != LiveState.Live) return@launch
             geminiClient = client
 
-            val newPlayer = LiveAudioPlayer { message ->
+            val newPlayer = LiveAudioPlayer(liveSpeechSpeed) { message ->
                 if (generation == runGeneration) endWithError("Error: $message")
             }
             player = newPlayer
@@ -419,7 +422,13 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
         val pending = PendingLiveEnding(generation)
         pendingLiveEnding = pending
         geminiClient?.sendToolResponse(id, name, response)
-        val confirmed = withTimeoutOrNull(LIVE_CONFIRMATION_TIMEOUT_MILLISECONDS) {
+        // Slow playback needs proportionally longer for the same spoken confirmation to drain;
+        // faster playback keeps the original budget, which also covers the model's answer latency.
+        val confirmationTimeout = maxOf(
+            LIVE_CONFIRMATION_TIMEOUT_MILLISECONDS,
+            (LIVE_CONFIRMATION_TIMEOUT_MILLISECONDS / liveSpeechSpeed).toLong(),
+        )
+        val confirmed = withTimeoutOrNull(confirmationTimeout) {
             pending.turnComplete.await()
             currentCoroutineContext().ensureActive()
             if (generation != runGeneration || _state.value != LiveState.Live) return@withTimeoutOrNull
