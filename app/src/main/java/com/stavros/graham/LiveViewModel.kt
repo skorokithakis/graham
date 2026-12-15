@@ -17,6 +17,8 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
+import java.time.ZonedDateTime
+import java.time.format.DateTimeFormatter
 
 private const val LIVE_NOTIFICATION_TEXT = "Live conversation active"
 
@@ -49,6 +51,14 @@ private const val SYSTEM_INSTRUCTION =
         "action needs a detail that only Stavrobot knows, ask Stavrobot first, then call the " +
         "direct tool. Pass the user's request to ask_stavrobot in full, without shortening it, " +
         "and read Stavrobot's answer back naturally. Call hang_up when the user says goodbye."
+
+// Gemini does not know the phone's clock or time zone: without this it set an alarm "in ten
+// minutes" from UTC, two hours early. The time is read once per session, which drifts by at most
+// the session's length, at most about fifteen minutes.
+private fun systemInstructionWithLocalTime(): String =
+    SYSTEM_INSTRUCTION + " The user's current local date and time is " +
+        ZonedDateTime.now().format(DateTimeFormatter.ofPattern("EEEE d MMMM yyyy, HH:mm, VV")) +
+        ". Use local time for alarms."
 
 private val ASK_STAVROBOT_DECLARATION = GeminiFunctionDeclaration(
     name = "ask_stavrobot",
@@ -208,7 +218,7 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
             val client = GeminiLiveClient(
                 apiKey = settings.geminiApiKey,
                 voice = settings.geminiVoice,
-                systemInstruction = SYSTEM_INSTRUCTION,
+                systemInstruction = systemInstructionWithLocalTime(),
                 functionDeclarations = liveFunctionDeclarations(),
                 listener = LiveListener(generation),
             )

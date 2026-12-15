@@ -357,8 +357,10 @@ fun ConversationScreen(
     LaunchedEffect(autoStartRequested) {
         if (!autoStartRequested) return@LaunchedEffect
         onAutoStartConsumed()
+        // The headset's assistant command starts Live mode, the user's choice of default since
+        // SYM-507; chat mode is still the Start button.
         if (state == ConversationState.Idle && liveState == LiveState.Idle) {
-            startConversation()
+            startLive()
         }
     }
 
