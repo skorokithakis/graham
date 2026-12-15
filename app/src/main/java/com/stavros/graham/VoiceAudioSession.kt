@@ -1,6 +1,7 @@
 package com.stavros.graham
 
 import android.app.ForegroundServiceStartNotAllowedException
+import android.app.KeyguardManager
 import android.content.Context
 import android.content.Intent
 import android.media.AudioAttributes
@@ -11,6 +12,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
 import androidx.annotation.RequiresApi
 
 // The output devices whose removal means the sound can only continue on the phone's own speaker.
@@ -92,9 +94,16 @@ class VoiceAudioSession(
         // exception in its own error, which says nothing to the user about why nothing was heard.
         const val BACKGROUND_SERVICE_REFUSED_MESSAGE =
             "Android does not allow the microphone to start while the app is in the background"
+
+        // A headset voice command can reach the app while the phone is asleep or locked. Android 14
+        // refuses the microphone foreground type when no activity is really visible, so the start
+        // is refused before the service is started and the user is told why nothing was heard.
+        const val LOCKED_PHONE_REFUSED_MESSAGE = "Unlock the phone to talk to Graham"
     }
 
     private val audioManager = context.getSystemService(AudioManager::class.java)
+    private val powerManager = context.getSystemService(PowerManager::class.java)
+    private val keyguardManager = context.getSystemService(KeyguardManager::class.java)
     private val settings = Settings(context)
 
     private val audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
@@ -186,14 +195,19 @@ class VoiceAudioSession(
      * Android does not allow an app without that service to do. Repeated calls reach the same
      * service, and [enterListening] starts it too.
      *
-     * Returns false when Android refuses the start, which it does from Android 12 on for a call
-     * made while the app is in the background. The caller turns that into the voice mode's own
-     * error, because without the service the microphone cannot be opened from the background.
+     * Returns null when the service is started, or the message to report as the refusal. Android
+     * refuses the start from Android 12 on for a call made while the app is in the background; a
+     * locked or asleep phone is refused here before that, because Android 14 would otherwise kill
+     * the process when the service asks to go to the foreground with the microphone type. The
+     * caller turns a refusal into the voice mode's own error, because without the service the
+     * microphone cannot be opened from the background.
      */
-    fun startForegroundService(): Boolean {
+    fun startForegroundService(): String? {
         // Only the first call may start it: a voice mode that starts the service in the foreground
         // and then listens from the background would be refused a second start by Android 12.
-        if (isServiceStarted) return true
+        if (isServiceStarted) return null
+        val lockedRefusal = lockedOrAsleepRefusal()
+        if (lockedRefusal != null) return lockedRefusal
         val intent = Intent(context, ConversationService::class.java)
             .putExtra(ConversationService.EXTRA_NOTIFICATION_TEXT, notificationText)
             .putExtra(ConversationService.EXTRA_ALLOW_LOCATION, allowLocation)
@@ -204,9 +218,25 @@ class VoiceAudioSession(
             context.startForegroundService(intent)
             true
         }
-        if (started) isServiceStarted = true
-        return started
+        return if (started) {
+            isServiceStarted = true
+            null
+        } else {
+            BACKGROUND_SERVICE_REFUSED_MESSAGE
+        }
     }
+
+    // The pre-check only approximates Android's while-in-use rule: the activity was even TOP when
+    // the start was refused, but the display was asleep. A phone that is locked or asleep cannot
+    // be talked to anyway, so its refusal keeps the service from ever starting. Once the service
+    // has started, Symphony and chat deliberately listen later with the screen off, so the check
+    // is bypassed then.
+    private fun lockedOrAsleepRefusal(): String? =
+        if (!isServiceStarted && (!powerManager.isInteractive || keyguardManager.isKeyguardLocked)) {
+            LOCKED_PHONE_REFUSED_MESSAGE
+        } else {
+            null
+        }
 
     @RequiresApi(Build.VERSION_CODES.S)
     private fun startServiceOnAndroid12(intent: Intent): Boolean =
@@ -233,16 +263,24 @@ class VoiceAudioSession(
      */
     suspend fun enterListening(): Boolean {
         val startGeneration = generation
+        // A locked phone has to say so rather than report the audio as busy, so the check runs
+        // before the focus is asked for.
+        val lockedRefusal = lockedOrAsleepRefusal()
+        if (lockedRefusal != null) {
+            onError(lockedRefusal)
+            return false
+        }
         // Without the audio focus the user would not hear the reply, so the turn ends here, before
         // the service, call mode and the recorder start.
         if (!requestAudioFocus()) {
             onError("The audio is in use by another app")
             return false
         }
-        // A start from the background is refused from Android 12 on, and the recorder cannot open
+        // A locked phone or a start from the background is refused, and the recorder cannot open
         // the microphone without the service, so the turn ends here as it does for the audio.
-        if (!startForegroundService()) {
-            onError(BACKGROUND_SERVICE_REFUSED_MESSAGE)
+        val refusal = startForegroundService()
+        if (refusal != null) {
+            onError(refusal)
             return false
         }
         // The order matters for a Bluetooth headset: it switches to call mode when the SCO manager
@@ -273,12 +311,18 @@ class VoiceAudioSession(
      */
     suspend fun enterLive(): Boolean {
         val startGeneration = generation
+        val lockedRefusal = lockedOrAsleepRefusal()
+        if (lockedRefusal != null) {
+            onError(lockedRefusal)
+            return false
+        }
         if (!requestAudioFocus()) {
             onError("The audio is in use by another app")
             return false
         }
-        if (!startForegroundService()) {
-            onError(BACKGROUND_SERVICE_REFUSED_MESSAGE)
+        val refusal = startForegroundService()
+        if (refusal != null) {
+            onError(refusal)
             return false
         }
         // A teardown that landed during the focus or service request must not be followed by a

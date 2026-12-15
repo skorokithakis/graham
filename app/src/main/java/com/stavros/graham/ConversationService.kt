@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.pm.ServiceInfo
+import android.os.Build
 import android.os.IBinder
 import android.util.Log
 import androidx.core.content.ContextCompat
@@ -71,15 +72,43 @@ class ConversationService : Service() {
             if (allowLocation && hasLocationPermission) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0
         try {
             startForeground(NOTIFICATION_ID, notification, serviceType)
-        } catch (_: SecurityException) {
+        } catch (exception: SecurityException) {
             // Android 14 also refuses the location type when the app has no while-in-use access to
             // location at that moment, for example on a start from the background. A conversation
             // with no microphone is worse than one whose get_location tool fails, so the service
             // starts with the microphone alone and the tool reports its own error.
+            if (serviceType == ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) {
+                startAsShortService(notification, exception)
+                return START_NOT_STICKY
+            }
             Log.w(TAG, "Location foreground type refused; starting with the microphone only")
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            try {
+                startForeground(
+                    NOTIFICATION_ID,
+                    notification,
+                    ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE,
+                )
+            } catch (microphoneException: SecurityException) {
+                startAsShortService(notification, microphoneException)
+            }
         }
         return START_NOT_STICKY
+    }
+
+    // Android 14 can also refuse the microphone only start, for example when the screen was locked
+    // or asleep and no activity was visible. A service that never calls startForeground is killed
+    // by the platform, so this still goes to the foreground, with the short service type, which
+    // needs no while-in-use access, and stops the service at once. Below Android 14 the microphone
+    // type does not throw, so a refusal there is a real error and is left to propagate.
+    private fun startAsShortService(notification: Notification, exception: SecurityException) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.UPSIDE_DOWN_CAKE) throw exception
+        Log.w(TAG, "Microphone foreground type refused; starting as a short service and stopping")
+        startForeground(
+            NOTIFICATION_ID,
+            notification,
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_SHORT_SERVICE,
+        )
+        stopSelf()
     }
 
     override fun onBind(intent: Intent?): IBinder? = null

@@ -56,7 +56,7 @@
         </activity>
         <service
             android:name=".ConversationService"
-            android:foregroundServiceType="microphone|location"
+            android:foregroundServiceType="microphone|location|shortService"
             android:exported="false" />
     </application>
 
