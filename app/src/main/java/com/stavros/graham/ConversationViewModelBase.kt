@@ -65,8 +65,10 @@ abstract class ConversationViewModelBase(application: Application) : AndroidView
 
     private var chatClient = buildChatClient()
     // The tools the bot can call on the phone. The hangup is a callback rather than something the
-    // screen could carry out, because it ends the turn through this view model's own state.
-    private val chatTools = ChatTools.forConversation(
+    // screen could carry out, because it ends the turn through this view model's own state. Live
+    // mode builds Gemini's direct declarations and calls from the same instances, so a direct tool
+    // has the same schema, check and action as the one Stavrobot calls.
+    protected val chatTools = ChatTools.forConversation(
         context = getApplication<Application>(),
         settings = settings,
         endConversation = { performHangup() },

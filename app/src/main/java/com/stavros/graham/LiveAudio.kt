@@ -6,14 +6,17 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
+import android.os.SystemClock
 import android.util.Log
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -49,6 +52,10 @@ private const val PLAYER_BUFFER_MILLISECONDS = 120
 // wait for the track to take the one slice that is being written.
 private const val WRITE_SLICE_MILLISECONDS = 10
 private const val WRITE_SLICE_BYTES = PLAYER_SAMPLE_RATE * BYTES_PER_SAMPLE * WRITE_SLICE_MILLISECONDS / 1000
+
+// How long a drain waits for the playback head to move before it gives up. The track does not always
+// report the end of its buffer, as in the other modes' playback; the caller also has its own limit.
+private const val DRAIN_PROGRESS_TIMEOUT_MILLISECONDS = 1_000L
 
 /**
  * Records the microphone of Live mode, where the answer is played while the microphone is open.
@@ -249,6 +256,18 @@ class LiveAudioPlayer(private val onError: (String) -> Unit) {
     }
 
     /**
+     * Suspends until every chunk queued before this call has been played, or the player is
+     * released. The wait is ordered with the chunks themselves, so audio written while the drain
+     * is queued is ahead of the sentinel and has been given to the track by the time the wait ends.
+     */
+    suspend fun awaitDrained() {
+        val queue = queue ?: return
+        val drained = CompletableDeferred<Unit>()
+        if (queue.trySend(PlaybackMessage.Drain(drained)).isFailure) return
+        drained.await()
+    }
+
+    /**
      * Stops the sound and releases the audio track. The queue is closed so that no chunk written
      * afterwards is played, and the playing coroutine stops and releases the track as it ends.
      */
@@ -295,19 +314,54 @@ class LiveAudioPlayer(private val onError: (String) -> Unit) {
 
         try {
             track.play()
+            // The frames of the chunks written since the last flush, and the head position that
+            // flush left, so a drain knows which head position the queued audio ends at. A flush
+            // discards whatever the track still held, which is why the count starts again from the
+            // head observed after it rather than from the frames written since the conversation began.
+            var headBaseFrames = 0L
+            var writtenFrames = 0L
             while (true) {
                 // A closed queue ends the playback: release() has nothing left to play for.
                 val message = queue.receiveCatching().getOrNull() ?: return
                 val stillPlaying = when (message) {
-                    is PlaybackMessage.Audio -> writeChunk(track, message.samples)
+                    is PlaybackMessage.Audio -> {
+                        val frames = writeChunk(track, message.samples)
+                        if (frames < 0) {
+                            false
+                        } else {
+                            writtenFrames += frames
+                            true
+                        }
+                    }
                     PlaybackMessage.Flush -> {
                         dropBufferedAudio(track)
+                        headBaseFrames = track.headPositionFrames()
+                        writtenFrames = 0L
+                        true
+                    }
+                    is PlaybackMessage.Drain -> {
+                        val stillPlaying = try {
+                            drainPlayback(
+                                track = track,
+                                bufferSize = bufferSize,
+                                headBaseFrames = headBaseFrames,
+                                writtenFrames = writtenFrames,
+                            )
+                        } finally {
+                            message.completed.complete(Unit)
+                        }
+                        if (!stillPlaying) return
                         true
                     }
                 }
                 if (!stillPlaying) return
             }
         } finally {
+            // A drain that was still queued when playback ended has nothing left to wait for.
+            while (true) {
+                val message = queue.tryReceive().getOrNull() ?: break
+                if (message is PlaybackMessage.Drain) message.completed.complete(Unit)
+            }
             try {
                 track.stop()
             } catch (_: IllegalStateException) {
@@ -322,25 +376,63 @@ class LiveAudioPlayer(private val onError: (String) -> Unit) {
 
     // Writes one chunk, a slice at a time. The chunk belongs to the answer that was playing when it
     // was taken from the queue, so a flush that arrives while the track is full ends the rest of it
-    // rather than being reached only after the whole chunk has been played. Returns false when the
-    // track refused the audio.
-    private suspend fun writeChunk(track: AudioTrack, samples: ByteArray): Boolean {
+    // rather than being reached only after the whole chunk has been played. Returns the number of
+    // frames written, or -1 when the track refused the audio.
+    private suspend fun writeChunk(track: AudioTrack, samples: ByteArray): Int {
         val generation = flushGeneration
         var offset = 0
+        var writtenFrames = 0
         while (offset < samples.size) {
             currentCoroutineContext().ensureActive()
-            if (flushGeneration != generation) return true
+            if (flushGeneration != generation) return writtenFrames
             val count = minOf(WRITE_SLICE_BYTES, samples.size - offset)
             val written = track.write(samples, offset, count)
             if (written <= 0) {
                 Log.w(TAG, "The audio track refused $written bytes of the answer")
                 withContext(Dispatchers.Main) { onError("The audio track refused the answer") }
-                return false
+                return -1
             }
             offset += written
+            writtenFrames += written / BYTES_PER_SAMPLE
         }
-        return true
+        return writtenFrames
     }
+
+    // Waits until the track has presented the queued audio. The streaming track only plays a short
+    // tail once it holds a buffer's worth again, as in the other modes' playback, so a buffer of
+    // silence is written to push the last of the answer out before the head is watched. Returns
+    // false when the track refused that silence.
+    private suspend fun drainPlayback(
+        track: AudioTrack,
+        bufferSize: Int,
+        headBaseFrames: Long,
+        writtenFrames: Long,
+    ): Boolean {
+        if (writtenFrames == 0L) return true
+        val silenceFrames = writeChunk(track, ByteArray(bufferSize))
+        if (silenceFrames < 0) return false
+        val targetFrames = headBaseFrames + writtenFrames + silenceFrames
+        var previousPosition = track.headPositionFrames()
+        var lastProgressTime = SystemClock.elapsedRealtime()
+        while (true) {
+            currentCoroutineContext().ensureActive()
+            val position = track.headPositionFrames()
+            if (position >= targetFrames) return true
+            if (position != previousPosition) {
+                previousPosition = position
+                lastProgressTime = SystemClock.elapsedRealtime()
+            } else if (SystemClock.elapsedRealtime() - lastProgressTime >=
+                DRAIN_PROGRESS_TIMEOUT_MILLISECONDS
+            ) {
+                Log.w(TAG, "Drain gave up at frame $position of $targetFrames")
+                return true
+            }
+            delay(10)
+        }
+    }
+
+    // Android reports the head as a signed int holding an unsigned 32-bit frame count.
+    private fun AudioTrack.headPositionFrames(): Long = playbackHeadPosition.toLong() and 0xFFFFFFFFL
 
     // Pausing and flushing together is what discards the audio the track has already been given: a
     // flush on a playing streaming track leaves the mixer holding what it buffered, and the answer
@@ -357,6 +449,8 @@ class LiveAudioPlayer(private val onError: (String) -> Unit) {
         class Audio(val samples: ByteArray) : PlaybackMessage
 
         object Flush : PlaybackMessage
+
+        class Drain(val completed: CompletableDeferred<Unit>) : PlaybackMessage
     }
 }
 

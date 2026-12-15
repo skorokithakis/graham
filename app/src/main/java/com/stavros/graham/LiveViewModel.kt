@@ -3,6 +3,7 @@ package com.stavros.graham
 import android.app.Application
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
@@ -13,29 +14,49 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
 
 private const val LIVE_NOTIFICATION_TEXT = "Live conversation active"
 
+// How long the model has to speak its confirmation and for that answer to finish playing before the
+// ending runs anyway. A model that does not answer the tool response must not leave the user in a
+// conversation that has already been told it is over.
+private const val LIVE_CONFIRMATION_TIMEOUT_MILLISECONDS = 5_000L
+
+private const val CONFIRMATION_REQUEST = "Done. Say a short confirmation to the user."
+
+// The tools Gemini calls itself in Live mode. Everything else stays on Stavrobot, whose requests
+// keep all of its tools.
+private val LIVE_DIRECT_TOOL_NAMES = setOf(
+    "hang_up",
+    "set_timer",
+    "set_alarm",
+    "play_song",
+    "resume_music",
+    "start_symphony",
+)
+
 // The model is the voice of the assistant rather than the assistant itself: anything that needs the
-// user's data or a phone action goes through Stavrobot, whose existing tools and ending checks stay
-// on that side. The model's own job is the conversation, relaying answers and ending on goodbye.
+// user's data or memory goes through Stavrobot, while timers, alarms, music and Symphony mode have
+// direct tools whose schemas and actions stay those of the chat tools.
 private const val SYSTEM_INSTRUCTION =
     "You are the voice of the user's assistant on their phone. Answer simple conversation " +
-        "directly yourself. For anything about the user, their data, their memory, reminders, " +
-        "messages, or any phone action such as timers, alarms, calls, navigation, music or " +
-        "switching to Symphony mode, call " +
-        "ask_stavrobot. Pass the user's request to ask_stavrobot in full, without shortening it, " +
+        "directly yourself. Use your direct tools for timers, alarms, music and switching to " +
+        "Symphony mode. Use ask_stavrobot for anything about the user, their data or memory, and " +
+        "for actions that have no direct tool, such as calls, navigation or location. If a direct " +
+        "action needs a detail that only Stavrobot knows, ask Stavrobot first, then call the " +
+        "direct tool. Pass the user's request to ask_stavrobot in full, without shortening it, " +
         "and read Stavrobot's answer back naturally. Call hang_up when the user says goodbye."
 
 private val ASK_STAVROBOT_DECLARATION = GeminiFunctionDeclaration(
     name = "ask_stavrobot",
-    description = "Ask the user's assistant Stavrobot about the user, their data, memory, " +
-        "reminders or messages, or to perform any phone action such as setting a timer or alarm, " +
-        "calling or messaging someone, navigating, playing music or switching to Symphony mode. " +
-        "Pass the user's request in " +
-        "full. The result is Stavrobot's answer to read back to the user.",
+    description = "Ask the user's assistant Stavrobot about the user, their data or memory, or " +
+        "to perform an action that has no direct tool, such as calling or messaging someone, " +
+        "navigating or reading the user's location. Also use it when a direct timer, alarm, music " +
+        "or Symphony tool needs a detail only Stavrobot knows, before you call that tool. Pass " +
+        "the user's request in full. The result is Stavrobot's answer to read back to the user.",
     parameters = JSONObject()
         .put("type", "object")
         .put(
@@ -50,16 +71,6 @@ private val ASK_STAVROBOT_DECLARATION = GeminiFunctionDeclaration(
         .put("required", JSONArray().put("message")),
 )
 
-private val HANG_UP_DECLARATION = GeminiFunctionDeclaration(
-    name = "hang_up",
-    description = "End the conversation. Call it when the user says goodbye.",
-    parameters = JSONObject()
-        .put("type", "object")
-        .put("properties", JSONObject()),
-)
-
-private val LIVE_FUNCTIONS = listOf(ASK_STAVROBOT_DECLARATION, HANG_UP_DECLARATION)
-
 // The Live API takes 16 kHz mono 16-bit PCM; a ShortArray from the recorder is converted to the
 // little-endian bytes the client sends.
 private fun ShortArray.toLittleEndianPcm(): ByteArray {
@@ -73,16 +84,23 @@ private fun ShortArray.toLittleEndianPcm(): ByteArray {
 }
 
 /**
- * The state of Live mode: the full-duplex Gemini conversation, its audio and its two tools.
+ * The state of Live mode: the full-duplex Gemini conversation, its audio and its tools.
  *
  * The session owns the audio stack for the whole conversation, unlike chat mode, which starts and
  * stops it around each turn: Gemini decides when the user has finished speaking, and the model's
- * answer plays while the microphone stays open. The phone tools are not offered to Gemini directly;
- * Stavrobot keeps running them and their ending checks, and Live mode closes and runs the ending
- * through the same path chat mode uses.
+ * answer plays while the microphone stays open. Gemini calls a few phone tools directly, using the
+ * same definitions, checks and actions as Stavrobot's; the rest of the phone tools stay on
+ * Stavrobot. Every ending, direct or from Stavrobot, runs only after Gemini has spoken a short
+ * confirmation, through the same path chat mode uses.
  */
 class LiveViewModel(application: Application) : ConversationViewModelBase(application) {
     private val context = getApplication<Application>()
+
+    // The subset of the conversation tools Gemini calls directly, with the definitions and actions
+    // Stavrobot's tools have, so a schema or an ending check cannot drift between the two.
+    private val directTools: List<ChatTool> =
+        chatTools.filter { tool -> tool.name in LIVE_DIRECT_TOOL_NAMES }
+    private val directToolsByName: Map<String, ChatTool> = directTools.associateBy { it.name }
 
     private val _state = MutableStateFlow(LiveState.Idle)
     val state: StateFlow<LiveState> = _state.asStateFlow()
@@ -100,9 +118,14 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
     // Written on the main thread and read by the WebSocket's reader thread for the model's audio.
     @Volatile private var player: LiveAudioPlayer? = null
 
-    // The Stavrobot requests in flight, by Gemini's tool call id, so a cancellation can end the
-    // one it names. Touched on the main thread only.
+    // The tool requests in flight, by Gemini's tool call id, so a cancellation can end the one it
+    // names. A pending ending's wait lives in its tool job too, so Stop, an error or a new
+    // conversation cancels it along with the request. Touched on the main thread only.
     private val toolJobs = mutableMapOf<String, Job>()
+
+    // An ending waiting for Gemini to speak its confirmation and for that answer to finish playing.
+    // Touched on the main thread only.
+    private var pendingLiveEnding: PendingLiveEnding? = null
 
     // The bubble each transcript is appended to until the turn ends. Touched on the main thread only.
     private var currentInputMessageId: Int? = null
@@ -123,6 +146,7 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
     override fun cancelRequestForError() {
         startJob?.cancel()
         startJob = null
+        pendingLiveEnding = null
         toolJobs.values.forEach { it.cancel() }
         toolJobs.clear()
     }
@@ -134,6 +158,7 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
     fun start() {
         if (_state.value != LiveState.Idle) return
         resetForNewConversation()
+        pendingLiveEnding = null
         val generation = ++runGeneration
         _rmsLevel.value = 0f
         currentInputMessageId = null
@@ -184,7 +209,7 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
                 apiKey = settings.geminiApiKey,
                 voice = settings.geminiVoice,
                 systemInstruction = SYSTEM_INSTRUCTION,
-                functionDeclarations = LIVE_FUNCTIONS,
+                functionDeclarations = liveFunctionDeclarations(),
                 listener = LiveListener(generation),
             )
             if (isEndingWithError || _state.value != LiveState.Live) return@launch
@@ -225,6 +250,7 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
         runGeneration++
         startJob?.cancel()
         startJob = null
+        pendingLiveEnding = null
         toolJobs.values.forEach { it.cancel() }
         toolJobs.clear()
         geminiClient?.close()
@@ -242,24 +268,82 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
         _rmsLevel.value = 0f
     }
 
+    private fun liveFunctionDeclarations(): List<GeminiFunctionDeclaration> =
+        listOf(ASK_STAVROBOT_DECLARATION) + directTools.map { tool ->
+            GeminiFunctionDeclaration(
+                name = tool.name,
+                description = tool.description,
+                parameters = tool.parameters,
+            )
+        }
+
     private fun handleToolCall(generation: Int, id: String, name: String, arguments: JSONObject) {
         if (generation != runGeneration || _state.value != LiveState.Live) return
-        when (name) {
-            "hang_up" -> performHangup()
-            "ask_stavrobot" -> {
-                val message = (arguments.opt("message") as? String)?.trim().orEmpty()
-                val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
-                    try {
-                        runAskStavrobot(generation, id, name, message)
-                    } finally {
-                        toolJobs.remove(id)
-                    }
-                }
-                toolJobs[id] = job
-                job.start()
-            }
-            else -> geminiClient?.sendToolResponse(id, name, "Unknown function: $name")
+        if (name == "ask_stavrobot") {
+            val message = (arguments.opt("message") as? String)?.trim().orEmpty()
+            launchToolJob(id) { runAskStavrobot(generation, id, name, message) }
+            return
         }
+        val tool = directToolsByName[name]
+        if (tool == null) {
+            geminiClient?.sendToolResponse(id, name, "Unknown function: $name")
+            return
+        }
+        launchToolJob(id) { runDirectTool(generation, id, name, tool, arguments) }
+    }
+
+    private fun launchToolJob(id: String, block: suspend CoroutineScope.() -> Unit) {
+        val job = viewModelScope.launch(start = CoroutineStart.LAZY) {
+            try {
+                block()
+            } finally {
+                toolJobs.remove(id)
+            }
+        }
+        toolJobs[id] = job
+        job.start()
+    }
+
+    private suspend fun runDirectTool(
+        generation: Int,
+        id: String,
+        name: String,
+        tool: ChatTool,
+        arguments: JSONObject,
+    ) {
+        if (generation != runGeneration || _state.value != LiveState.Live) return
+        if (!tool.endsConversation) {
+            val result = try {
+                tool.run(arguments)
+            } catch (exception: CancellationException) {
+                throw exception
+            } catch (exception: Exception) {
+                exception.message ?: exception.toString()
+            }
+            if (generation != runGeneration || _state.value != LiveState.Live) return
+            geminiClient?.sendToolResponse(id, name, result)
+            return
+        }
+        val check = try {
+            tool.check?.invoke(arguments) ?: ToolCheck()
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (exception: Exception) {
+            ToolCheck(rejection = exception.message ?: exception.toString())
+        }
+        if (generation != runGeneration || _state.value != LiveState.Live) return
+        val rejection = check.rejection
+        if (rejection != null) {
+            geminiClient?.sendToolResponse(id, name, rejection)
+            return
+        }
+        awaitConfirmationAndEnd(
+            generation = generation,
+            id = id,
+            name = name,
+            ending = EndingToolCall(tool, arguments, check.action),
+            response = CONFIRMATION_REQUEST,
+        )
     }
 
     private suspend fun CoroutineScope.runAskStavrobot(
@@ -282,8 +366,15 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
             val ending = result.ending
             if (ending != null) {
                 // The ending's own action closes the conversation first, as it does in chat mode,
-                // and the call confirmation, if any, lands in this mode's pending call.
-                performEnding(ending)
+                // and the call confirmation, if any, lands in this mode's pending call. The model
+                // hears Stavrobot's reply plus the confirmation request so it can speak one before
+                // the ending runs.
+                val response = if (result.reply.isBlank()) {
+                    CONFIRMATION_REQUEST
+                } else {
+                    "${result.reply} $CONFIRMATION_REQUEST"
+                }
+                awaitConfirmationAndEnd(generation, id, name, ending, response)
             } else {
                 geminiClient?.sendToolResponse(id, name, result.reply)
             }
@@ -301,6 +392,32 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
                 exception.message ?: "The request to Stavrobot failed.",
             )
         }
+    }
+
+    // Sends the tool response that asks the model for its short spoken confirmation, then waits for
+    // the turn to finish and the player to play the answer out, or for the 5 s limit to run out, and
+    // performs the ending through the shared ending path. A cancellation from Stop, an error or a
+    // new conversation discards the pending ending without performing it.
+    private suspend fun awaitConfirmationAndEnd(
+        generation: Int,
+        id: String,
+        name: String,
+        ending: EndingToolCall,
+        response: String,
+    ) {
+        val pending = PendingLiveEnding(generation)
+        pendingLiveEnding = pending
+        geminiClient?.sendToolResponse(id, name, response)
+        withTimeoutOrNull(LIVE_CONFIRMATION_TIMEOUT_MILLISECONDS) {
+            pending.turnComplete.await()
+            currentCoroutineContext().ensureActive()
+            if (generation != runGeneration || _state.value != LiveState.Live) return@withTimeoutOrNull
+            player?.awaitDrained()
+        }
+        currentCoroutineContext().ensureActive()
+        if (generation != runGeneration || _state.value != LiveState.Live) return
+        if (pendingLiveEnding === pending) pendingLiveEnding = null
+        performEnding(ending)
     }
 
     private fun appendTranscript(generation: Int, text: String, isUser: Boolean) {
@@ -358,6 +475,10 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
         override fun onTurnComplete() {
             viewModelScope.launch {
                 if (generation != runGeneration) return@launch
+                pendingLiveEnding
+                    ?.takeIf { pending -> pending.generation == generation }
+                    ?.turnComplete
+                    ?.complete(Unit)
                 currentInputMessageId = null
                 currentOutputMessageId = null
             }
@@ -383,4 +504,9 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
         endingJob?.cancel()
         releaseLiveResources()
     }
+
+    private class PendingLiveEnding(
+        val generation: Int,
+        val turnComplete: CompletableDeferred<Unit> = CompletableDeferred(),
+    )
 }
