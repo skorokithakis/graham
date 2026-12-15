@@ -8,6 +8,7 @@ import okhttp3.Request
 import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.ArrayDeque
@@ -355,6 +356,13 @@ class GeminiLiveClient(
         }
 
         if (message.has("goAway")) listener.onGoAway()
+    }
+
+    // The Live API sends every server message, setupComplete included, as a binary frame holding
+    // UTF-8 JSON, not as a text frame. Without this override OkHttp drops them silently: the setup
+    // never completes, the audio stays queued, and the session neither answers nor fails.
+    override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+        onMessage(webSocket, bytes.utf8())
     }
 
     // A transcript of no words carries nothing to report; the API sends empty ones as well.
