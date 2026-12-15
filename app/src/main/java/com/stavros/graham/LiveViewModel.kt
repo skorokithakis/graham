@@ -45,23 +45,6 @@ private val LIVE_DIRECT_TOOL_NAMES = setOf(
     "start_symphony",
 )
 
-// The model is the voice of the assistant rather than the assistant itself: anything that needs the
-// user's data or memory goes through Stavrobot, while timers, alarms, music, the clock and Symphony
-// mode have direct tools whose schemas and actions stay those of the chat tools. The current time
-// is a tool rather than part of this instruction, because a time written into the setup message
-// goes stale during a long session.
-private const val SYSTEM_INSTRUCTION =
-    "You are the voice of the user's assistant on their phone. Answer simple conversation " +
-        "directly yourself. Use your direct tools for timers, alarms, music, the current time and " +
-        "date, and switching to Symphony mode. For alarms relative to now, such as 'in ten " +
-        "minutes', use set_alarm's minutes_from_now. Use get_current_time for any other question " +
-        "about the current time or date. Use ask_stavrobot for anything about the user, their " +
-        "data or memory, and for actions that have no direct tool, such as calls, navigation or " +
-        "location. If a direct action needs a detail that only Stavrobot knows, ask Stavrobot " +
-        "first, then call the direct tool. Pass the user's request to ask_stavrobot in full, " +
-        "without shortening it, and read Stavrobot's answer back naturally. Call hang_up when the " +
-        "user says goodbye."
-
 private val GET_CURRENT_TIME_DECLARATION = GeminiFunctionDeclaration(
     name = "get_current_time",
     description = "Get the phone's current local date, time and time zone. Use it when the user " +
@@ -232,7 +215,7 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
             val client = GeminiLiveClient(
                 apiKey = settings.geminiApiKey,
                 voice = settings.geminiVoice,
-                systemInstruction = SYSTEM_INSTRUCTION,
+                systemInstruction = settings.liveSystemInstruction,
                 functionDeclarations = liveFunctionDeclarations(),
                 listener = LiveListener(generation),
             )

@@ -15,6 +15,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -42,6 +43,7 @@ fun SettingsScreen(onSave: () -> Unit) {
     var sonioxVoice by remember { mutableStateOf(settings.sonioxVoice) }
     var geminiApiKey by remember { mutableStateOf(settings.geminiApiKey) }
     var geminiVoice by remember { mutableStateOf(settings.geminiVoice) }
+    var liveSystemInstruction by remember { mutableStateOf(settings.liveSystemInstruction) }
     var symphonyBaseUrl by remember { mutableStateOf(settings.symphonyBaseUrl) }
     var symphonyApiToken by remember { mutableStateOf(settings.symphonyApiToken) }
     var spotifyClientId by remember { mutableStateOf(settings.spotifyClientId) }
@@ -63,6 +65,8 @@ fun SettingsScreen(onSave: () -> Unit) {
             style = MaterialTheme.typography.headlineMedium,
         )
 
+        SectionHeading("Stavrobot")
+
         OutlinedTextField(
             value = stavrobotBaseUrl,
             onValueChange = { stavrobotBaseUrl = it },
@@ -83,44 +87,6 @@ fun SettingsScreen(onSave: () -> Unit) {
         )
 
         OutlinedTextField(
-            value = symphonyBaseUrl,
-            onValueChange = { symphonyBaseUrl = it },
-            label = { Text("Symphony base URL") },
-            supportingText = { Text("The daemon's address; the app adds /api/v1") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-        )
-
-        OutlinedTextField(
-            value = symphonyApiToken,
-            onValueChange = { symphonyApiToken = it },
-            label = { Text("Symphony API token") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            // The token can act as the user on the daemon and must not sit readable on screen.
-            visualTransformation = PasswordVisualTransformation(),
-        )
-
-        OutlinedTextField(
-            value = spotifyClientId,
-            onValueChange = { spotifyClientId = it },
-            label = { Text("Spotify client ID") },
-            supportingText = { Text("From a Spotify app's dashboard; play_song needs it to search") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-        )
-
-        OutlinedTextField(
-            value = spotifyClientSecret,
-            onValueChange = { spotifyClientSecret = it },
-            label = { Text("Spotify client secret") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            // The secret buys tokens that act as the app, so it must not sit readable on screen.
-            visualTransformation = PasswordVisualTransformation(),
-        )
-
-        OutlinedTextField(
             value = callContactWhitelist,
             onValueChange = { callContactWhitelist = it },
             label = { Text("Contacts that are called without asking") },
@@ -133,6 +99,8 @@ fun SettingsScreen(onSave: () -> Unit) {
             modifier = Modifier.fillMaxWidth(),
             minLines = 3,
         )
+
+        SectionHeading("Soniox (chat mode)")
 
         OutlinedTextField(
             value = sonioxApiKey,
@@ -158,6 +126,23 @@ fun SettingsScreen(onSave: () -> Unit) {
             singleLine = true,
         )
 
+        Text(text = "TTS speed: ${"%.2f".format(ttsSpeed)}x")
+        Slider(
+            value = ttsSpeed,
+            onValueChange = { raw ->
+                // Snap to the nearest 0.05 increment so the displayed value matches
+                // what will actually be stored.
+                val steps = ((raw - MINIMUM_TTS_SPEED) / 0.05f).roundToInt()
+                ttsSpeed = MINIMUM_TTS_SPEED + steps * 0.05f
+            },
+            valueRange = MINIMUM_TTS_SPEED..MAXIMUM_TTS_SPEED,
+            // 11 internal steps = 12 positions of 0.05 across the 0.7–1.3 range.
+            steps = 11,
+            modifier = Modifier.fillMaxWidth(),
+        )
+
+        SectionHeading("Gemini (Live mode)")
+
         OutlinedTextField(
             value = geminiApiKey,
             onValueChange = { geminiApiKey = it },
@@ -178,20 +163,61 @@ fun SettingsScreen(onSave: () -> Unit) {
             singleLine = true,
         )
 
-        Text(text = "TTS speed: ${"%.2f".format(ttsSpeed)}x")
-        Slider(
-            value = ttsSpeed,
-            onValueChange = { raw ->
-                // Snap to the nearest 0.05 increment so the displayed value matches
-                // what will actually be stored.
-                val steps = ((raw - MINIMUM_TTS_SPEED) / 0.05f).roundToInt()
-                ttsSpeed = MINIMUM_TTS_SPEED + steps * 0.05f
-            },
-            valueRange = MINIMUM_TTS_SPEED..MAXIMUM_TTS_SPEED,
-            // 11 internal steps = 12 positions of 0.05 across the 0.7–1.3 range.
-            steps = 11,
+        OutlinedTextField(
+            value = liveSystemInstruction,
+            onValueChange = { liveSystemInstruction = it },
+            label = { Text("Live system instruction") },
             modifier = Modifier.fillMaxWidth(),
+            minLines = 4,
         )
+
+        TextButton(onClick = { liveSystemInstruction = DEFAULT_LIVE_SYSTEM_INSTRUCTION }) {
+            Text("Reset to default")
+        }
+
+        SectionHeading("Symphony")
+
+        OutlinedTextField(
+            value = symphonyBaseUrl,
+            onValueChange = { symphonyBaseUrl = it },
+            label = { Text("Symphony base URL") },
+            supportingText = { Text("The daemon's address; the app adds /api/v1") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+        )
+
+        OutlinedTextField(
+            value = symphonyApiToken,
+            onValueChange = { symphonyApiToken = it },
+            label = { Text("Symphony API token") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            // The token can act as the user on the daemon and must not sit readable on screen.
+            visualTransformation = PasswordVisualTransformation(),
+        )
+
+        SectionHeading("Spotify")
+
+        OutlinedTextField(
+            value = spotifyClientId,
+            onValueChange = { spotifyClientId = it },
+            label = { Text("Spotify client ID") },
+            supportingText = { Text("From a Spotify app's dashboard; play_song needs it to search") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+        )
+
+        OutlinedTextField(
+            value = spotifyClientSecret,
+            onValueChange = { spotifyClientSecret = it },
+            label = { Text("Spotify client secret") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            // The secret buys tokens that act as the app, so it must not sit readable on screen.
+            visualTransformation = PasswordVisualTransformation(),
+        )
+
+        SectionHeading("Sounds")
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -216,6 +242,7 @@ fun SettingsScreen(onSave: () -> Unit) {
                 settings.sonioxVoice = sonioxVoice
                 settings.geminiApiKey = geminiApiKey
                 settings.geminiVoice = geminiVoice
+                settings.liveSystemInstruction = liveSystemInstruction
                 settings.symphonyBaseUrl = symphonyBaseUrl
                 settings.symphonyApiToken = symphonyApiToken
                 settings.spotifyClientId = spotifyClientId
@@ -228,4 +255,12 @@ fun SettingsScreen(onSave: () -> Unit) {
             Text("Save")
         }
     }
+}
+
+@Composable
+private fun SectionHeading(title: String) {
+    Text(
+        text = title,
+        style = MaterialTheme.typography.titleMedium,
+    )
 }

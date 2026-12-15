@@ -17,6 +17,7 @@ private const val KEY_SYMPHONY_API_TOKEN = "symphonyApiToken"
 private const val KEY_SPOTIFY_CLIENT_ID = "spotifyClientId"
 private const val KEY_SPOTIFY_CLIENT_SECRET = "spotifyClientSecret"
 private const val KEY_CALL_CONTACT_WHITELIST = "callContactWhitelist"
+private const val KEY_LIVE_SYSTEM_INSTRUCTION = "liveSystemInstruction"
 
 const val DEFAULT_STAVROBOT_BASE_URL = ""
 const val DEFAULT_API_TOKEN = ""
@@ -35,6 +36,23 @@ const val DEFAULT_SYMPHONY_API_TOKEN = ""
 const val DEFAULT_SPOTIFY_CLIENT_ID = ""
 const val DEFAULT_SPOTIFY_CLIENT_SECRET = ""
 const val DEFAULT_CALL_CONTACT_WHITELIST = ""
+
+// The model is the voice of the assistant rather than the assistant itself: anything that needs the
+// user's data or memory goes through Stavrobot, while timers, alarms, music, the clock and Symphony
+// mode have direct tools whose schemas and actions stay those of the chat tools. The current time
+// is a tool rather than part of this instruction, because a time written into the setup message
+// goes stale during a long session.
+const val DEFAULT_LIVE_SYSTEM_INSTRUCTION =
+    "You are the voice of the user's assistant on their phone. Answer simple conversation " +
+        "directly yourself. Use your direct tools for timers, alarms, music, the current time and " +
+        "date, and switching to Symphony mode. For alarms relative to now, such as 'in ten " +
+        "minutes', use set_alarm's minutes_from_now. Use get_current_time for any other question " +
+        "about the current time or date. Use ask_stavrobot for anything about the user, their " +
+        "data or memory, and for actions that have no direct tool, such as calls, navigation or " +
+        "location. If a direct action needs a detail that only Stavrobot knows, ask Stavrobot " +
+        "first, then call the direct tool. Pass the user's request to ask_stavrobot in full, " +
+        "without shortening it, and read Stavrobot's answer back naturally. Call hang_up when the " +
+        "user says goodbye."
 
 class Settings(context: Context) {
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
@@ -100,6 +118,17 @@ class Settings(context: Context) {
         get() = prefs.getString(KEY_CALL_CONTACT_WHITELIST, DEFAULT_CALL_CONTACT_WHITELIST)
             ?: DEFAULT_CALL_CONTACT_WHITELIST
         set(value) = prefs.edit().putString(KEY_CALL_CONTACT_WHITELIST, value).apply()
+
+    // A blank value falls back to the default so Live never starts without an instruction.
+    var liveSystemInstruction: String
+        get() = prefs.getString(KEY_LIVE_SYSTEM_INSTRUCTION, DEFAULT_LIVE_SYSTEM_INSTRUCTION)
+            ?.takeIf { it.isNotBlank() } ?: DEFAULT_LIVE_SYSTEM_INSTRUCTION
+        // The default is stored as blank rather than as its text, because the screen saves the
+        // field even when it was never edited: storing the text would freeze that version and hide
+        // every later change to the built-in instruction.
+        set(value) = prefs.edit()
+            .putString(KEY_LIVE_SYSTEM_INSTRUCTION, if (value.trim() == DEFAULT_LIVE_SYSTEM_INSTRUCTION) "" else value)
+            .apply()
 
     // The names the whitelist actually lists. The text field that edits it can hold blank lines and
     // lines with space around the name, neither of which is a name: the tool compares whole display
