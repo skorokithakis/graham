@@ -1,6 +1,7 @@
 package com.stavros.graham
 
 import android.app.Application
+import android.util.Log
 import androidx.lifecycle.viewModelScope
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -19,6 +20,10 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
+
+// The Live session's events are logged by name only, never with their text: they are what tells,
+// from adb logcat after a test, whether the model called a tool and how an ending was reached.
+private const val TAG = "LiveViewModel"
 
 private const val LIVE_NOTIFICATION_TEXT = "Live conversation active"
 
@@ -431,7 +436,7 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
         val pending = PendingLiveEnding(generation)
         pendingLiveEnding = pending
         geminiClient?.sendToolResponse(id, name, response)
-        withTimeoutOrNull(LIVE_CONFIRMATION_TIMEOUT_MILLISECONDS) {
+        val confirmed = withTimeoutOrNull(LIVE_CONFIRMATION_TIMEOUT_MILLISECONDS) {
             pending.turnComplete.await()
             currentCoroutineContext().ensureActive()
             if (generation != runGeneration || _state.value != LiveState.Live) return@withTimeoutOrNull
@@ -440,6 +445,7 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
         currentCoroutineContext().ensureActive()
         if (generation != runGeneration || _state.value != LiveState.Live) return
         if (pendingLiveEnding === pending) pendingLiveEnding = null
+        Log.d(TAG, "Performing ending ${ending.tool.name} (${if (confirmed == null) "timed out" else "confirmed"})")
         performEnding(ending)
     }
 
@@ -477,6 +483,7 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
         }
 
         override fun onToolCall(id: String, name: String, arguments: JSONObject) {
+            Log.d(TAG, "Tool call $name ($id)")
             viewModelScope.launch {
                 if (generation != runGeneration || _state.value != LiveState.Live) return@launch
                 handleToolCall(generation, id, name, arguments)
@@ -484,6 +491,7 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
         }
 
         override fun onToolCallCancellation(ids: List<String>) {
+            Log.d(TAG, "Tool calls cancelled: $ids")
             viewModelScope.launch {
                 if (generation != runGeneration) return@launch
                 ids.forEach { id -> toolJobs.remove(id)?.cancel() }
@@ -491,11 +499,13 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
         }
 
         override fun onInterrupted() {
+            Log.d(TAG, "Interrupted")
             if (!isCurrent()) return
             player?.flush()
         }
 
         override fun onTurnComplete() {
+            Log.d(TAG, "Turn complete")
             viewModelScope.launch {
                 if (generation != runGeneration) return@launch
                 pendingLiveEnding

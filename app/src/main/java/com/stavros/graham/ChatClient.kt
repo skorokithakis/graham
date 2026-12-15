@@ -35,7 +35,7 @@ class ChatResult(val reply: String, val ending: EndingToolCall?)
  * something up to know whether the call could be made at all.
  */
 class EndingToolCall(
-    private val tool: ChatTool,
+    val tool: ChatTool,
     private val arguments: JSONObject,
     private val action: (suspend () -> String)? = null,
 ) {
