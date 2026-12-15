@@ -24,7 +24,8 @@ private const val LIVE_NOTIFICATION_TEXT = "Live conversation active"
 private const val SYSTEM_INSTRUCTION =
     "You are the voice of the user's assistant on their phone. Answer simple conversation " +
         "directly yourself. For anything about the user, their data, their memory, reminders, " +
-        "messages, or any phone action such as timers, alarms, calls, navigation or music, call " +
+        "messages, or any phone action such as timers, alarms, calls, navigation, music or " +
+        "switching to Symphony mode, call " +
         "ask_stavrobot. Pass the user's request to ask_stavrobot in full, without shortening it, " +
         "and read Stavrobot's answer back naturally. Call hang_up when the user says goodbye."
 
@@ -32,7 +33,8 @@ private val ASK_STAVROBOT_DECLARATION = GeminiFunctionDeclaration(
     name = "ask_stavrobot",
     description = "Ask the user's assistant Stavrobot about the user, their data, memory, " +
         "reminders or messages, or to perform any phone action such as setting a timer or alarm, " +
-        "calling or messaging someone, navigating or playing music. Pass the user's request in " +
+        "calling or messaging someone, navigating, playing music or switching to Symphony mode. " +
+        "Pass the user's request in " +
         "full. The result is Stavrobot's answer to read back to the user.",
     parameters = JSONObject()
         .put("type", "object")

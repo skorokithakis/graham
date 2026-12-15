@@ -12,6 +12,8 @@ import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.util.ArrayDeque
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 private const val TAG = "GeminiLiveClient"
@@ -42,6 +44,13 @@ private const val INVALID_KEY_MESSAGE = "Invalid Gemini API key"
 // A message OkHttp refused was refused because the socket is already closing, or because more than
 // 16 MiB of audio is waiting unsent, which is about nine minutes of a stalled network.
 private const val REJECTED_MESSAGE = "Gemini stopped accepting the request"
+
+// How long the server has to confirm the setup. A session whose confirmation never arrives would
+// otherwise hold the microphone audio forever and neither answer nor fail, which is how a
+// misread confirmation once looked on the phone: a moving waveform and silence.
+private const val SETUP_TIMEOUT_SECONDS = 10L
+
+private const val SETUP_TIMEOUT_MESSAGE = "Gemini did not confirm the session setup"
 
 // The close code of a session that ended the way the client asked it to.
 private const val NORMAL_CLOSURE_CODE = 1000
@@ -157,7 +166,17 @@ class GeminiLiveClient(
             apiKey.isBlank() -> fail(NO_KEY_MESSAGE)
             apiKey.any { character -> character.code !in PRINTABLE_ASCII_FIRST..PRINTABLE_ASCII_LAST } ->
                 fail(INVALID_KEY_MESSAGE)
-            else -> connect(withKeyInQuery = false)
+            else -> {
+                connect(withKeyInQuery = false)
+                timeoutExecutor.schedule(
+                    {
+                        val isSetupComplete = synchronized(pendingLock) { isReady }
+                        if (!isSetupComplete) fail(SETUP_TIMEOUT_MESSAGE)
+                    },
+                    SETUP_TIMEOUT_SECONDS,
+                    TimeUnit.SECONDS,
+                )
+            }
         }
     }
 
@@ -411,5 +430,11 @@ class GeminiLiveClient(
         // takes the socket's read timeout off once the upgrade has succeeded, so a session that is
         // silent while the user is not speaking is never cut off.
         private val httpClient = OkHttpClient()
+
+        // One daemon thread for the setup deadlines of every session. A deadline that fires after
+        // its session ended does nothing, because fail() ignores an ended session.
+        private val timeoutExecutor = Executors.newSingleThreadScheduledExecutor { runnable ->
+            Thread(runnable, "GeminiLiveSetupTimeout").apply { isDaemon = true }
+        }
     }
 }
