@@ -33,6 +33,8 @@ import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.text.Normalizer
+import java.time.ZonedDateTime
+import java.time.temporal.ChronoUnit
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -54,6 +56,9 @@ private const val LOCATION_TIMEOUT_MILLISECONDS = 10_000L
 // A day is the longest timer the app offers, so a misheard number does not ask the clock app for a
 // timer the user would cancel long before it rings.
 private const val MAXIMUM_TIMER_SECONDS = 86_400
+
+// A day is the longest relative alarm the app offers, for the same reason as the timer limit.
+private const val MAXIMUM_ALARM_MINUTES_FROM_NOW = 1_440
 
 // A shorter name matches most of an address book, so the bot has to ask for a fuller one; a name
 // the address book holds in full is exempt, because there is nothing fuller to ask for.
@@ -314,7 +319,9 @@ object ChatTools {
     private fun setAlarmTool(context: Context) = ChatTool(
         name = "set_alarm",
         description = VOICE_CONTEXT + "Set an alarm on the phone. It rings in the clock app at " +
-            "the given time.",
+            "the given time. Use minutes_from_now for alarms relative to now, such as 'in ten " +
+            "minutes' or 'in two hours'. Otherwise give the hour and minute in local time. Give " +
+            "either hour and minute or minutes_from_now, not both.",
         parameters = JSONObject()
             .put("type", "object")
             .put(
@@ -333,27 +340,81 @@ object ChatTools {
                             .put("description", "The minute of the alarm, from 0 to 59."),
                     )
                     .put(
+                        "minutes_from_now",
+                        JSONObject()
+                            .put("type", "integer")
+                            .put("minimum", 1)
+                            .put("maximum", MAXIMUM_ALARM_MINUTES_FROM_NOW)
+                            .put(
+                                "description",
+                                "How many minutes from now the alarm should ring, from 1 to " +
+                                    "$MAXIMUM_ALARM_MINUTES_FROM_NOW. Use this for alarms " +
+                                    "relative to now.",
+                            ),
+                    )
+                    .put(
                         "label",
                         JSONObject()
                             .put("type", "string")
                             .put("description", "What the alarm is for, shown when it rings."),
                     ),
-            )
-            .put("required", JSONArray().put("hour").put("minute")),
+            ),
         run = { arguments ->
-            val hour = arguments.optInt("hour", -1)
-            val minute = arguments.optInt("minute", -1)
-            if (hour !in 0..23 || minute !in 0..59) {
-                "An alarm needs an hour from 0 to 23 and a minute from 0 to 59."
+            val hasClockTime = arguments.has("hour") || arguments.has("minute")
+            val hasMinutesFromNow = arguments.has("minutes_from_now")
+            if (hasClockTime == hasMinutesFromNow) {
+                if (hasClockTime) {
+                    "Give either hour and minute or minutes_from_now, not both."
+                } else {
+                    "An alarm needs either an hour and a minute or minutes_from_now."
+                }
             } else {
-                val intent = Intent(AlarmClock.ACTION_SET_ALARM)
-                    .putExtra(AlarmClock.EXTRA_HOUR, hour)
-                    .putExtra(AlarmClock.EXTRA_MINUTES, minute)
-                    .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
-                val label = (arguments.opt("label") as? String)?.trim().orEmpty()
-                if (label.isNotEmpty()) intent.putExtra(AlarmClock.EXTRA_MESSAGE, label)
-                startApp(context, intent, "No clock app on the phone can set an alarm.")
-                    ?: "Asked the clock app to set an alarm for %02d:%02d.".format(hour, minute)
+                val requestedHour: Int
+                val requestedMinute: Int
+                val error: String?
+                if (hasMinutesFromNow) {
+                    val minutes = arguments.optInt("minutes_from_now", 0)
+                    if (minutes !in 1..MAXIMUM_ALARM_MINUTES_FROM_NOW) {
+                        requestedHour = 0
+                        requestedMinute = 0
+                        error = "minutes_from_now has to be between 1 and " +
+                            "$MAXIMUM_ALARM_MINUTES_FROM_NOW."
+                    } else {
+                        // Rounding to the nearest minute matches the clock display the user reads,
+                        // so "in ten minutes" set at 04:47:40 rings at 04:58; the clock app only
+                        // accepts an hour and a minute anyway.
+                        val alarmTime = ZonedDateTime.now()
+                            .plusMinutes(minutes.toLong())
+                            .plusSeconds(30)
+                            .truncatedTo(ChronoUnit.MINUTES)
+                        requestedHour = alarmTime.hour
+                        requestedMinute = alarmTime.minute
+                        error = null
+                    }
+                } else {
+                    requestedHour = arguments.optInt("hour", -1)
+                    requestedMinute = arguments.optInt("minute", -1)
+                    error = if (requestedHour !in 0..23 || requestedMinute !in 0..59) {
+                        "An alarm needs an hour from 0 to 23 and a minute from 0 to 59."
+                    } else {
+                        null
+                    }
+                }
+                if (error != null) {
+                    error
+                } else {
+                    val intent = Intent(AlarmClock.ACTION_SET_ALARM)
+                        .putExtra(AlarmClock.EXTRA_HOUR, requestedHour)
+                        .putExtra(AlarmClock.EXTRA_MINUTES, requestedMinute)
+                        .putExtra(AlarmClock.EXTRA_SKIP_UI, true)
+                    val label = (arguments.opt("label") as? String)?.trim().orEmpty()
+                    if (label.isNotEmpty()) intent.putExtra(AlarmClock.EXTRA_MESSAGE, label)
+                    startApp(context, intent, "No clock app on the phone can set an alarm.")
+                        ?: "Asked the clock app to set an alarm for %02d:%02d.".format(
+                            requestedHour,
+                            requestedMinute,
+                        )
+                }
             }
         },
     )

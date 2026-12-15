@@ -41,24 +41,33 @@ private val LIVE_DIRECT_TOOL_NAMES = setOf(
 )
 
 // The model is the voice of the assistant rather than the assistant itself: anything that needs the
-// user's data or memory goes through Stavrobot, while timers, alarms, music and Symphony mode have
-// direct tools whose schemas and actions stay those of the chat tools.
+// user's data or memory goes through Stavrobot, while timers, alarms, music, the clock and Symphony
+// mode have direct tools whose schemas and actions stay those of the chat tools. The current time
+// is a tool rather than part of this instruction, because a time written into the setup message
+// goes stale during a long session.
 private const val SYSTEM_INSTRUCTION =
     "You are the voice of the user's assistant on their phone. Answer simple conversation " +
-        "directly yourself. Use your direct tools for timers, alarms, music and switching to " +
-        "Symphony mode. Use ask_stavrobot for anything about the user, their data or memory, and " +
-        "for actions that have no direct tool, such as calls, navigation or location. If a direct " +
-        "action needs a detail that only Stavrobot knows, ask Stavrobot first, then call the " +
-        "direct tool. Pass the user's request to ask_stavrobot in full, without shortening it, " +
-        "and read Stavrobot's answer back naturally. Call hang_up when the user says goodbye."
+        "directly yourself. Use your direct tools for timers, alarms, music, the current time and " +
+        "date, and switching to Symphony mode. For alarms relative to now, such as 'in ten " +
+        "minutes', use set_alarm's minutes_from_now. Use get_current_time for any other question " +
+        "about the current time or date. Use ask_stavrobot for anything about the user, their " +
+        "data or memory, and for actions that have no direct tool, such as calls, navigation or " +
+        "location. If a direct action needs a detail that only Stavrobot knows, ask Stavrobot " +
+        "first, then call the direct tool. Pass the user's request to ask_stavrobot in full, " +
+        "without shortening it, and read Stavrobot's answer back naturally. Call hang_up when the " +
+        "user says goodbye."
 
-// Gemini does not know the phone's clock or time zone: without this it set an alarm "in ten
-// minutes" from UTC, two hours early. The time is read once per session, which drifts by at most
-// the session's length, at most about fifteen minutes.
-private fun systemInstructionWithLocalTime(): String =
-    SYSTEM_INSTRUCTION + " The user's current local date and time is " +
-        ZonedDateTime.now().format(DateTimeFormatter.ofPattern("EEEE d MMMM yyyy, HH:mm, VV")) +
-        ". Use local time for alarms."
+private val GET_CURRENT_TIME_DECLARATION = GeminiFunctionDeclaration(
+    name = "get_current_time",
+    description = "Get the phone's current local date, time and time zone. Use it when the user " +
+        "asks what the time or date is.",
+    parameters = JSONObject()
+        .put("type", "object")
+        .put("properties", JSONObject()),
+)
+
+private fun currentLocalTime(): String =
+    ZonedDateTime.now().format(DateTimeFormatter.ofPattern("EEEE d MMMM yyyy, HH:mm, VV"))
 
 private val ASK_STAVROBOT_DECLARATION = GeminiFunctionDeclaration(
     name = "ask_stavrobot",
@@ -218,7 +227,7 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
             val client = GeminiLiveClient(
                 apiKey = settings.geminiApiKey,
                 voice = settings.geminiVoice,
-                systemInstruction = systemInstructionWithLocalTime(),
+                systemInstruction = SYSTEM_INSTRUCTION,
                 functionDeclarations = liveFunctionDeclarations(),
                 listener = LiveListener(generation),
             )
@@ -279,7 +288,7 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
     }
 
     private fun liveFunctionDeclarations(): List<GeminiFunctionDeclaration> =
-        listOf(ASK_STAVROBOT_DECLARATION) + directTools.map { tool ->
+        listOf(ASK_STAVROBOT_DECLARATION, GET_CURRENT_TIME_DECLARATION) + directTools.map { tool ->
             GeminiFunctionDeclaration(
                 name = tool.name,
                 description = tool.description,
@@ -292,6 +301,10 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
         if (name == "ask_stavrobot") {
             val message = (arguments.opt("message") as? String)?.trim().orEmpty()
             launchToolJob(id) { runAskStavrobot(generation, id, name, message) }
+            return
+        }
+        if (name == "get_current_time") {
+            geminiClient?.sendToolResponse(id, name, currentLocalTime())
             return
         }
         val tool = directToolsByName[name]
