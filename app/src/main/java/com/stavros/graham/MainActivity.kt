@@ -59,6 +59,10 @@ class MainActivity : ComponentActivity() {
     // the one showing.
     private val symphonyViewModel: SymphonyViewModel by viewModels()
 
+    // The same instance the Conversation screen renders, so a voice command can be dropped while
+    // Live mode is running and settings changes reach the chat client Live mode uses for Stavrobot.
+    private val liveViewModel: LiveViewModel by viewModels()
+
     // Lives in the activity rather than a ViewModel so it is dropped on recreation, which is
     // what makes a single trigger fire once.
     private val voiceCommandPending = mutableStateOf(false)
@@ -91,6 +95,7 @@ class MainActivity : ComponentActivity() {
                     var currentDestination by remember { mutableStateOf(NavigationDestination.Conversation) }
                     val conversationViewModel: ConversationViewModel = viewModel()
                     val conversationState by conversationViewModel.state.collectAsState()
+                    val liveState by liveViewModel.state.collectAsState()
                     val voiceCommandRequested by voiceCommandPending
                     val symphonyStartRequested by symphonyStartPending
 
@@ -106,11 +111,13 @@ class MainActivity : ComponentActivity() {
 
                     // Keep the screen on only while the app is actively doing something, so the
                     // normal screen timeout applies when the user isn't interacting.
-                    LaunchedEffect(conversationState) {
-                        if (conversationState == ConversationState.Idle) {
-                            activityWindow.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
-                        } else {
+                    LaunchedEffect(conversationState, liveState) {
+                        val conversationActive = conversationState != ConversationState.Idle ||
+                            liveState != LiveState.Idle
+                        if (conversationActive) {
                             activityWindow.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+                        } else {
+                            activityWindow.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                         }
                     }
 
@@ -137,6 +144,7 @@ class MainActivity : ComponentActivity() {
                                         onClick = {
                                             if (destination != NavigationDestination.Conversation) {
                                                 conversationViewModel.stopConversation()
+                                                liveViewModel.stopConversation()
                                             }
                                             symphonyStartPending.value = false
                                             currentDestination = destination
@@ -173,8 +181,12 @@ class MainActivity : ComponentActivity() {
                                     },
                                     actions = {
                                         IconButton(
-                                            onClick = { conversationViewModel.clearMessages() },
-                                            enabled = conversationState == ConversationState.Idle,
+                                            onClick = {
+                                                conversationViewModel.clearMessages()
+                                                liveViewModel.clearMessages()
+                                            },
+                                            enabled = conversationState == ConversationState.Idle &&
+                                                liveState == LiveState.Idle,
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Filled.Delete,
@@ -189,6 +201,7 @@ class MainActivity : ComponentActivity() {
                                 when (currentDestination) {
                                     NavigationDestination.Conversation -> ConversationScreen(
                                         conversationViewModel = conversationViewModel,
+                                        liveViewModel = liveViewModel,
                                         autoStartRequested = voiceCommandRequested,
                                         onAutoStartConsumed = { voiceCommandPending.value = false },
                                         onStartSymphony = {
@@ -203,6 +216,7 @@ class MainActivity : ComponentActivity() {
                                     NavigationDestination.Settings -> SettingsScreen(
                                         onSave = {
                                             conversationViewModel.reloadSettings()
+                                            liveViewModel.reloadSettings()
                                             currentDestination = NavigationDestination.Conversation
                                         },
                                     )
@@ -231,6 +245,7 @@ class MainActivity : ComponentActivity() {
     private fun handleVoiceCommand(action: String?) {
         if (action != Intent.ACTION_VOICE_COMMAND) return
         if (symphonyViewModel.ui.value.state != SymphonyState.Idle) return
+        if (liveViewModel.state.value != LiveState.Idle) return
         voiceCommandPending.value = true
     }
 }

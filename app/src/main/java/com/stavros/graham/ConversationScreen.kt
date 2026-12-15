@@ -101,6 +101,7 @@ private val PauseIcon: ImageVector = ImageVector.Builder(
 @Composable
 fun ConversationScreen(
     conversationViewModel: ConversationViewModel = viewModel(),
+    liveViewModel: LiveViewModel = viewModel(),
     autoStartRequested: Boolean = false,
     onAutoStartConsumed: () -> Unit = {},
     onStartSymphony: () -> Unit = {},
@@ -108,6 +109,10 @@ fun ConversationScreen(
     val state by conversationViewModel.state.collectAsState()
     val messages by conversationViewModel.messages.collectAsState()
     val pendingCall by conversationViewModel.pendingCall.collectAsState()
+    val liveState by liveViewModel.state.collectAsState()
+    val liveMessages by liveViewModel.messages.collectAsState()
+    val livePendingCall by liveViewModel.pendingCall.collectAsState()
+    val liveRmsLevel by liveViewModel.rmsLevel.collectAsState()
     val context = LocalContext.current
 
     var rmsLevel by remember { mutableFloatStateOf(0f) }
@@ -115,6 +120,11 @@ fun ConversationScreen(
     var replayPlayer by remember { mutableStateOf<MediaPlayer?>(null) }
     var playingMessageId by remember { mutableStateOf<Int?>(null) }
     var isPlaybackPaused by remember { mutableStateOf(false) }
+    // Which mode's transcript the screen shows. Live becomes the shown mode when it starts and
+    // stays until chat or Live starts again, so the error or "Conversation was stopped" bubble of
+    // a Live conversation that returned to Idle remains readable.
+    var showingLive by remember { mutableStateOf(false) }
+    var pendingLiveStart by remember { mutableStateOf(false) }
 
     val voiceAudioSession = remember {
         VoiceAudioSession(
@@ -144,8 +154,8 @@ fun ConversationScreen(
             onHeadsetDisconnected = {
                 conversationViewModel.endWithError("Error: The headset was disconnected")
             },
-            // Only chat mode's tools read the position, so only its foreground service claims the
-            // location type.
+            // Chat mode's foreground service claims the location type so its location tool works
+            // while the screen is off.
             allowLocation = true,
         )
     }
@@ -305,25 +315,39 @@ fun ConversationScreen(
         // contacts permissions are for the bot's tools, and BLUETOOTH_CONNECT only decides where the
         // sound goes, so any of those being denied still starts the conversation.
         if (results[Manifest.permission.RECORD_AUDIO] == true) {
-            conversationViewModel.startListening()
+            if (pendingLiveStart) {
+                showingLive = true
+                liveViewModel.start()
+            } else {
+                conversationViewModel.startListening()
+            }
         } else {
             Log.w(TAG, "RECORD_AUDIO permission denied; not starting conversation")
         }
+        pendingLiveStart = false
     }
 
+    val conversationPermissions = buildList {
+        add(Manifest.permission.RECORD_AUDIO)
+        add(Manifest.permission.ACCESS_FINE_LOCATION)
+        add(Manifest.permission.ACCESS_COARSE_LOCATION)
+        add(Manifest.permission.CALL_PHONE)
+        add(Manifest.permission.READ_CONTACTS)
+        // BLUETOOTH_CONNECT is a runtime permission only on API 31+.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+            add(Manifest.permission.BLUETOOTH_CONNECT)
+        }
+    }.toTypedArray()
+
     val startConversation = {
-        val permissions = buildList {
-            add(Manifest.permission.RECORD_AUDIO)
-            add(Manifest.permission.ACCESS_FINE_LOCATION)
-            add(Manifest.permission.ACCESS_COARSE_LOCATION)
-            add(Manifest.permission.CALL_PHONE)
-            add(Manifest.permission.READ_CONTACTS)
-            // BLUETOOTH_CONNECT is a runtime permission only on API 31+.
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                add(Manifest.permission.BLUETOOTH_CONNECT)
-            }
-        }.toTypedArray()
-        permissionLauncher.launch(permissions)
+        pendingLiveStart = false
+        showingLive = false
+        permissionLauncher.launch(conversationPermissions)
+    }
+
+    val startLive = {
+        pendingLiveStart = true
+        permissionLauncher.launch(conversationPermissions)
     }
 
     // A Bluetooth VOICE_COMMAND launch goes through the same permission request as the Start
@@ -333,25 +357,40 @@ fun ConversationScreen(
     LaunchedEffect(autoStartRequested) {
         if (!autoStartRequested) return@LaunchedEffect
         onAutoStartConsumed()
-        if (state == ConversationState.Idle) {
+        if (state == ConversationState.Idle && liveState == LiveState.Idle) {
             startConversation()
         }
     }
 
+    LaunchedEffect(liveState) {
+        if (liveState == LiveState.Live) {
+            showingLive = true
+        } else if (liveViewModel.consumeStartSymphonyRequest()) {
+            onStartSymphony()
+        }
+    }
+
+    LaunchedEffect(state) {
+        if (state != ConversationState.Idle) {
+            showingLive = false
+        }
+    }
+
     val listState = rememberLazyListState()
+    val displayedMessages = if (showingLive) liveMessages else messages
 
     // Index 0 of the reversed list is the newest message, and the newest item sits at the
     // bottom edge, so scrolling to it reveals the end of a reply taller than the screen
     // rather than its first line.
-    LaunchedEffect(messages.size) {
-        if (messages.isNotEmpty()) {
+    LaunchedEffect(displayedMessages.size, showingLive) {
+        if (displayedMessages.isNotEmpty()) {
             listState.animateScrollToItem(0)
         }
     }
 
     // While the reply is spoken it has no audio file yet, so the bubble of the last bot message
-    // is the one whose play button becomes the pause button.
-    val speakingMessageId = if (state == ConversationState.Speaking) {
+    // is the one whose play button becomes the pause button. Live messages have no reply button.
+    val speakingMessageId = if (!showingLive && state == ConversationState.Speaking) {
         messages.lastOrNull { !it.isUser }?.id
     } else {
         null
@@ -374,7 +413,7 @@ fun ConversationScreen(
             // oldest at the top, newest at the bottom.
             reverseLayout = true,
         ) {
-            items(messages.asReversed(), key = { it.id }) { message ->
+            items(displayedMessages.asReversed(), key = { it.id }) { message ->
                 MessageBubble(
                     message = message,
                     conversationState = state,
@@ -391,7 +430,22 @@ fun ConversationScreen(
         }
 
         HorizontalDivider()
-        StatusBar(state = state, rmsLevel = rmsLevel)
+        val liveActive = liveState == LiveState.Live
+        val statusText = if (liveActive) {
+            "Live..."
+        } else {
+            when (state) {
+                ConversationState.Idle -> "Idle"
+                ConversationState.Listening -> "Listening..."
+                ConversationState.Sending -> "Thinking..."
+                ConversationState.Speaking -> "Speaking..."
+            }
+        }
+        StatusBar(
+            statusText = statusText,
+            rmsLevel = if (liveActive) liveRmsLevel else rmsLevel,
+            showWaveform = liveActive || (!showingLive && state == ConversationState.Listening),
+        )
         HorizontalDivider()
 
         Row(
@@ -400,28 +454,45 @@ fun ConversationScreen(
                 .padding(horizontal = 16.dp, vertical = 12.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            if (state == ConversationState.Idle) {
+            if (state == ConversationState.Idle && liveState == LiveState.Idle) {
                 Button(
                     onClick = startConversation,
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 56.dp),
                 ) {
-                    Text("Start", style = MaterialTheme.typography.titleMedium)
+                    Text("Start", style = MaterialTheme.typography.titleSmall)
                 }
                 // Symphony runs on its own screen, because leaving that screen ends it, so this
                 // button only asks the activity to route there and start the mode from there.
                 Button(
                     onClick = onStartSymphony,
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
                     modifier = Modifier
                         .weight(1f)
                         .heightIn(min = 56.dp),
                 ) {
-                    Text("Start Symphony", style = MaterialTheme.typography.titleMedium)
+                    Text("Start Symphony", style = MaterialTheme.typography.titleSmall)
+                }
+                Button(
+                    onClick = startLive,
+                    contentPadding = PaddingValues(horizontal = 4.dp, vertical = 4.dp),
+                    modifier = Modifier
+                        .weight(1f)
+                        .heightIn(min = 56.dp),
+                ) {
+                    Text("Start Live", style = MaterialTheme.typography.titleSmall)
                 }
             } else {
                 Button(
-                    onClick = { conversationViewModel.stopConversation() },
+                    onClick = {
+                        if (liveState != LiveState.Idle) {
+                            liveViewModel.stopConversation()
+                        } else {
+                            conversationViewModel.stopConversation()
+                        }
+                    },
                     modifier = Modifier
                         .fillMaxWidth()
                         .heightIn(min = 56.dp),
@@ -436,10 +507,24 @@ fun ConversationScreen(
     // for a tap here, in Idle, because the reply has been spoken and the conversation has ended by
     // the time the tool asks. The number is shown with the label of its type so the call can be
     // checked without it being read aloud.
-    val call = pendingCall
+    val call = if (showingLive) livePendingCall else pendingCall
     if (call != null) {
+        val confirmCall = { alwaysAllow: Boolean ->
+            if (showingLive) {
+                liveViewModel.confirmPendingCall(alwaysAllow)
+            } else {
+                conversationViewModel.confirmPendingCall(alwaysAllow)
+            }
+        }
+        val cancelCall = {
+            if (showingLive) {
+                liveViewModel.cancelPendingCall()
+            } else {
+                conversationViewModel.cancelPendingCall()
+            }
+        }
         AlertDialog(
-            onDismissRequest = { conversationViewModel.cancelPendingCall() },
+            onDismissRequest = { cancelCall() },
             title = { Text("Call ${call.name}?") },
             text = { Text("${call.label}: ${call.number}") },
             confirmButton = {
@@ -447,7 +532,7 @@ fun ConversationScreen(
                 // slot; Cancel sits in the dismiss slot, where a dialog's way out belongs.
                 Row {
                     TextButton(
-                        onClick = { conversationViewModel.confirmPendingCall(alwaysAllow = false) },
+                        onClick = { confirmCall(false) },
                     ) {
                         Text("Call")
                     }
@@ -456,7 +541,7 @@ fun ConversationScreen(
                     // be made this once.
                     if (!call.name.contains('\n') && !call.name.contains('\r')) {
                         TextButton(
-                            onClick = { conversationViewModel.confirmPendingCall(alwaysAllow = true) },
+                            onClick = { confirmCall(true) },
                         ) {
                             Text("Always allow")
                         }
@@ -464,7 +549,7 @@ fun ConversationScreen(
                 }
             },
             dismissButton = {
-                TextButton(onClick = { conversationViewModel.cancelPendingCall() }) {
+                TextButton(onClick = { cancelCall() }) {
                     Text("Cancel")
                 }
             },
@@ -657,14 +742,7 @@ private fun PlayButton(
 }
 
 @Composable
-private fun StatusBar(state: ConversationState, rmsLevel: Float) {
-    val statusText = when (state) {
-        ConversationState.Idle -> "Idle"
-        ConversationState.Listening -> "Listening..."
-        ConversationState.Sending -> "Thinking..."
-        ConversationState.Speaking -> "Speaking..."
-    }
-
+private fun StatusBar(statusText: String, rmsLevel: Float, showWaveform: Boolean) {
     Surface(
         modifier = Modifier.fillMaxWidth(),
         color = MaterialTheme.colorScheme.surfaceVariant,
@@ -679,7 +757,7 @@ private fun StatusBar(state: ConversationState, rmsLevel: Float) {
                 text = statusText,
                 style = MaterialTheme.typography.bodyMedium,
             )
-            if (state == ConversationState.Listening) {
+            if (showWaveform) {
                 WaveformIndicator(rmsLevel = rmsLevel)
             }
         }

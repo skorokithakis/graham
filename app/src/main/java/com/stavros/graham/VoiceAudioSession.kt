@@ -40,8 +40,8 @@ private val HEADSET_OUTPUT_TYPES = setOf(
  * that react to those state changes, and the callbacks arrive there too.
  *
  * @param shouldEndOnHeadsetRemoval read on the main thread when the headset is removed, to say
- * whether anything is running that the removal should end. For chat mode that is anything but
- * Idle.
+ * whether anything is running that the removal should end. For chat mode and Live mode that is
+ * anything but Idle.
  * @param onSpeechResult called on the main thread with the text of a transcribed speech segment
  * and the path of its recording.
  * @param onSpeechSegmentEnded called on the main thread when the VAD closes a speech segment, at
@@ -57,8 +57,9 @@ private val HEADSET_OUTPUT_TYPES = setOf(
  * @param notificationText what the foreground service's notification says, so that each voice mode
  * can name itself. Chat mode takes the default.
  * @param allowLocation true when the voice mode has a tool that reads the phone's position, which
- * is chat mode only. The foreground service then claims the location type, so the position stays
- * readable after the screen goes off; Symphony mode leaves it off and its start never asks for it.
+ * chat mode and Live mode do. The foreground service then claims the location type, so the
+ * position stays readable after the screen goes off; Symphony mode leaves it off and its start
+ * never asks for it.
  * @param sonioxContext what the transcription model is told to expect of the audio, or null when
  * the voice mode has nothing to add. It is fixed for the session, because the recognizer lives as
  * long as it does.
@@ -250,6 +251,39 @@ class VoiceAudioSession(
     }
 
     /**
+     * Starts a Live mode session: audio focus, foreground service and Bluetooth call mode, in the
+     * order the other modes need, without the speech recognizer, which Live mode does not use. The
+     * session keeps the focus and call mode for the whole conversation, including its tool calls.
+     *
+     * Returns false when the start did not happen. The failures are reported through [onError], as
+     * in [enterListening].
+     */
+    suspend fun enterLive(): Boolean {
+        val startGeneration = generation
+        if (!requestAudioFocus()) {
+            onError("The audio is in use by another app")
+            return false
+        }
+        if (!startForegroundService()) {
+            onError(BACKGROUND_SERVICE_REFUSED_MESSAGE)
+            return false
+        }
+        // A teardown that landed during the focus or service request must not be followed by a
+        // call mode request, which would then have nobody left to withdraw it.
+        if (generation != startGeneration) return false
+        scoManager.start(audioManager)
+        if (generation != startGeneration) {
+            scoManager.stop(audioManager)
+            return false
+        }
+        return true
+    }
+
+    /** The input device of the Bluetooth call mode the session selected, if any. */
+    val preferredInputDevice: AudioDeviceInfo?
+        get() = scoManager.preferredInputDevice
+
+    /**
      * Stops the microphone and withdraws Bluetooth call mode, but keeps the audio focus: the reply
      * is about to be played, and the next turn listens again without a fresh request.
      */
@@ -292,8 +326,12 @@ class VoiceAudioSession(
     fun releaseAudio() {
         generation++
         abandonAudioFocus()
-        context.stopService(Intent(context, ConversationService::class.java))
-        isServiceStarted = false
+        // Only the session that started the service may stop it: chat, Live and Symphony share the
+        // one foreground service, and a session that never started it must not stop another mode's.
+        if (isServiceStarted) {
+            context.stopService(Intent(context, ConversationService::class.java))
+            isServiceStarted = false
+        }
     }
 
     // Leaving the screen: unregisters the headset callback and ends the hold on the audio, then

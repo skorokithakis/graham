@@ -215,7 +215,7 @@ class SpeechRecognizer(
                     shortBuffer[index] / Short.MAX_VALUE.toFloat()
                 }
 
-                val rms = computeRms(floatSamples)
+                val rms = audioLevel(shortBuffer, samplesRead)
                 withContext(Dispatchers.Main) { onRmsChanged(rms) }
 
                 currentVad.acceptWaveform(floatSamples)
@@ -312,18 +312,6 @@ class SpeechRecognizer(
         WavWriter.write(file, shorts, SAMPLE_RATE)
         Log.d(TAG, "STT audio written to ${file.absolutePath}")
         file.absolutePath
-    }
-
-    private fun computeRms(samples: FloatArray): Float {
-        if (samples.isEmpty()) return 0f
-        val sumOfSquares = samples.fold(0f) { accumulator, sample -> accumulator + sample * sample }
-        val linearRms = Math.sqrt((sumOfSquares / samples.size).toDouble()).toFloat()
-        if (linearRms <= 0f) return 0f
-        // Convert to dB and shift into the 0–10 range that WaveformIndicator expects.
-        // 20*log10 of typical speech RMS (~0.05–0.3) gives roughly -26 to -10 dB.
-        // Adding 30 maps this to roughly 4–20, then clamping to 0–10.
-        val db = (20.0 * Math.log10(linearRms.toDouble())).toFloat() + 30f
-        return db.coerceAtLeast(0f)
     }
 
     fun stopListening() {

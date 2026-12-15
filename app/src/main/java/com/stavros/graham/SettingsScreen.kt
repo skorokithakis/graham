@@ -40,6 +40,8 @@ fun SettingsScreen(onSave: () -> Unit) {
     var sonioxApiKey by remember { mutableStateOf(settings.sonioxApiKey) }
     var sonioxRegion by remember { mutableStateOf(settings.sonioxRegion) }
     var sonioxVoice by remember { mutableStateOf(settings.sonioxVoice) }
+    var geminiApiKey by remember { mutableStateOf(settings.geminiApiKey) }
+    var geminiVoice by remember { mutableStateOf(settings.geminiVoice) }
     var symphonyBaseUrl by remember { mutableStateOf(settings.symphonyBaseUrl) }
     var symphonyApiToken by remember { mutableStateOf(settings.symphonyApiToken) }
     var spotifyClientId by remember { mutableStateOf(settings.spotifyClientId) }
@@ -156,6 +158,26 @@ fun SettingsScreen(onSave: () -> Unit) {
             singleLine = true,
         )
 
+        OutlinedTextField(
+            value = geminiApiKey,
+            onValueChange = { geminiApiKey = it },
+            label = { Text("Gemini API key") },
+            supportingText = { Text("Used by Live mode, which talks to the Gemini Live API") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            // The key buys the Live API on the user's account, so it must not sit readable on screen.
+            visualTransformation = PasswordVisualTransformation(),
+        )
+
+        OutlinedTextField(
+            value = geminiVoice,
+            onValueChange = { geminiVoice = it },
+            label = { Text("Gemini voice") },
+            supportingText = { Text("A prebuilt Live API voice, for example Zephyr or Puck") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+        )
+
         Text(text = "TTS speed: ${"%.2f".format(ttsSpeed)}x")
         Slider(
             value = ttsSpeed,
@@ -192,6 +214,8 @@ fun SettingsScreen(onSave: () -> Unit) {
                 settings.sonioxApiKey = sonioxApiKey
                 settings.sonioxRegion = sonioxRegion
                 settings.sonioxVoice = sonioxVoice
+                settings.geminiApiKey = geminiApiKey
+                settings.geminiVoice = geminiVoice
                 settings.symphonyBaseUrl = symphonyBaseUrl
                 settings.symphonyApiToken = symphonyApiToken
                 settings.spotifyClientId = spotifyClientId
