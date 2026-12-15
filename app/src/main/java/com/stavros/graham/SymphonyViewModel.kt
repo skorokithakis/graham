@@ -589,16 +589,7 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
             endsTurn(comment.kind) &&
             !isError(comment.kind)
 
-    // A turn ends with `final` (with or without a model suffix), a `context: ... tokens` label,
-    // `cleanup`, `qa`, `restart` or `error`. Every other kind is a notice that can follow a reply,
-    // such as `workspace`, `attachments` or `ignored`, and says nothing about the queue.
-    private fun endsTurn(kind: String?): Boolean = when {
-        kind == null -> false
-        kind.startsWith("final") -> true
-        kind.startsWith("context") -> true
-        kind.startsWith("error") -> true
-        else -> kind == "cleanup" || kind == "qa" || kind == "restart"
-    }
+    private fun endsTurn(kind: String?): Boolean = symphonyCommentEndsTurn(kind)
 
     // An error comment ends a turn, but it is never read aloud.
     private fun isError(kind: String?): Boolean = kind?.startsWith("error") == true

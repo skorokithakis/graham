@@ -12,6 +12,7 @@ import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
@@ -33,6 +34,9 @@ private val API_PATH_SEGMENTS = listOf("api", "v1")
 data class SymphonyTicket(
     val id: String,
     val title: String,
+    val state: String,
+    /** The ticket's project, the server's `repo_url` field: a clone URL or an `owner/name` shorthand. */
+    val project: String,
     /** True while the ticket holds an agent reply that has not been read yet. */
     val unread: Boolean,
 )
@@ -52,8 +56,27 @@ data class SymphonyComment(
 data class SymphonyTicketDetail(
     val id: String,
     val title: String,
+    val state: String,
+    val project: String,
+    val description: String,
+    val allowedActions: List<String>,
     val comments: List<SymphonyComment>,
 )
+
+/** One managed project of the daemon, as the projects endpoint returns it. */
+data class SymphonyProject(val name: String, val repoUrl: String)
+
+// A turn ends with `final` (with or without a model suffix), a `context: ... tokens` label,
+// `cleanup`, `qa`, `restart` or `error`. Every other kind is a notice that can follow a reply, such
+// as `workspace`, `attachments` or `ignored`, and says nothing about the queue. Shared by Symphony
+// voice mode and Live mode's ticket tools so the two cannot disagree on what ends a turn.
+internal fun symphonyCommentEndsTurn(kind: String?): Boolean = when {
+    kind == null -> false
+    kind.startsWith("final") -> true
+    kind.startsWith("context") -> true
+    kind.startsWith("error") -> true
+    else -> kind == "cleanup" || kind == "qa" || kind == "restart"
+}
 
 /**
  * The agent API of the Symphony daemon, at `/api/v1`.
@@ -89,34 +112,60 @@ class SymphonyClient(baseUrl: String, apiToken: String) {
     }
 
     /**
-     * Every ticket the agent is waiting on, newest first, with the unread flag of each.
+     * Ticket summaries, newest updated first, with the unread flag of each.
      *
-     * The list carries the flag itself, so one request serves both the Waiting screen and Find,
+     * The defaults are what Symphony voice mode uses: every ticket the agent is waiting on, with
+     * the list carrying the flag itself, so one request serves both the Waiting screen and Find,
      * which filters the unread tickets out of the same list rather than asking the server again.
+     * Live mode's ticket tool passes its own state and query filters, including null state for
+     * every state.
      */
-    suspend fun listTickets(): List<SymphonyTicket> = withContext(Dispatchers.IO) {
-        val url = apiUrl("tickets")
-            .newBuilder()
-            .addQueryParameter("state", "Needs Input")
-            .build()
+    suspend fun listTickets(
+        state: String? = "Needs Input",
+        query: String? = null,
+    ): List<SymphonyTicket> = withContext(Dispatchers.IO) {
+        val url = apiUrl("tickets").newBuilder().apply {
+            state?.takeIf { it.isNotBlank() }?.let { addQueryParameter("state", it) }
+            query?.takeIf { it.isNotBlank() }?.let { addQueryParameter("q", it) }
+        }.build()
         val tickets = JSONObject(get(url)).getJSONArray("tickets")
         (0 until tickets.length()).map { index ->
-            val ticket = tickets.getJSONObject(index)
-            SymphonyTicket(
-                id = ticket.getString("id"),
-                title = ticket.getString("title"),
-                unread = ticket.getBoolean("unread"),
-            )
+            parseTicketSummary(tickets.getJSONObject(index))
         }
     }
 
     suspend fun getTicket(ticketId: String): SymphonyTicketDetail = withContext(Dispatchers.IO) {
-        val ticket = JSONObject(get(apiUrl("tickets", ticketId)))
-        SymphonyTicketDetail(
-            id = ticket.getString("id"),
-            title = ticket.getString("title"),
-            comments = parseComments(ticket),
-        )
+        parseTicketDetail(JSONObject(get(apiUrl("tickets", ticketId))))
+    }
+
+    /**
+     * Creates a ticket, started when [start] is true and a Draft otherwise. The model is left out
+     * so the daemon's default applies.
+     */
+    suspend fun createTicket(
+        title: String,
+        description: String,
+        project: String,
+        start: Boolean,
+    ): SymphonyTicketDetail = withContext(Dispatchers.IO) {
+        val body = JSONObject()
+            .put("title", title)
+            .put("description", description)
+            .put("repo_url", project)
+            .put("start", start)
+        parseTicketDetail(JSONObject(post(apiUrl("tickets"), body.toString())))
+    }
+
+    /** Every managed project, with the name a person says and the `repo_url` tickets take. */
+    suspend fun listProjects(): List<SymphonyProject> = withContext(Dispatchers.IO) {
+        val projects = JSONObject(get(apiUrl("projects"))).getJSONArray("projects")
+        (0 until projects.length()).map { index ->
+            val project = projects.getJSONObject(index)
+            SymphonyProject(
+                name = project.getString("name"),
+                repoUrl = project.getString("repo_url"),
+            )
+        }
     }
 
     /** Starts, or finds, the clip that speaks `Project: <name>. Ticket: <title>`. */
@@ -160,13 +209,21 @@ class SymphonyClient(baseUrl: String, apiToken: String) {
      * Moves the ticket on with the `done` action, which changes the ticket's own state rather than
      * writing a comment.
      */
-    suspend fun markDone(ticketId: String): Unit = withContext(Dispatchers.IO) {
-        post(
-            apiUrl("tickets", ticketId, "actions"),
-            JSONObject().put("action", "done").toString(),
-        )
-        Unit
+    suspend fun markDone(ticketId: String) {
+        runTicketAction(ticketId, "done")
     }
+
+    /** Applies one state action from the ticket's `allowed_actions` and returns its new state. */
+    suspend fun runTicketAction(ticketId: String, action: String): String =
+        withContext(Dispatchers.IO) {
+            val ticket = JSONObject(
+                post(
+                    apiUrl("tickets", ticketId, "actions"),
+                    JSONObject().put("action", action).toString(),
+                ),
+            )
+            ticket.getString("state")
+        }
 
     // The key makes a repeated send of the same answer return the first comment instead of posting
     // a second one, even when the ticket has moved on in the meantime.
@@ -213,12 +270,36 @@ class SymphonyClient(baseUrl: String, apiToken: String) {
         httpClient.newCall(request).awaitBody { response ->
             val body = response.body?.string().orEmpty()
             if (!response.isSuccessful) {
-                throw IOException(symphonyErrorMessage(response.code, body))
+                throw SymphonyApiException(
+                    message = symphonyErrorMessage(response.code, body),
+                    hint = symphonyErrorHint(body),
+                )
             }
             body
         }
 
     private fun clipUrlOf(clip: String): String = JSONObject(clip).getString("url")
+
+    private fun parseTicketSummary(ticket: JSONObject): SymphonyTicket = SymphonyTicket(
+        id = ticket.getString("id"),
+        title = ticket.getString("title"),
+        state = ticket.getString("state"),
+        project = ticket.getString("repo_url"),
+        unread = ticket.getBoolean("unread"),
+    )
+
+    private fun parseTicketDetail(ticket: JSONObject): SymphonyTicketDetail {
+        val actions = ticket.optJSONArray("allowed_actions") ?: JSONArray()
+        return SymphonyTicketDetail(
+            id = ticket.getString("id"),
+            title = ticket.getString("title"),
+            state = ticket.getString("state"),
+            project = ticket.getString("repo_url"),
+            description = (ticket.opt("description") as? String).orEmpty(),
+            allowedActions = (0 until actions.length()).map { index -> actions.getString(index) },
+            comments = parseComments(ticket),
+        )
+    }
 
     private fun parseComments(ticket: JSONObject): List<SymphonyComment> {
         val comments = ticket.getJSONArray("comments")
@@ -267,8 +348,11 @@ internal suspend fun <T> Call.awaitBody(consume: (Response) -> T): T {
     }
 }
 
+internal class SymphonyApiException(message: String, val hint: String) : IOException(message)
+
 // Every failure of the API is {"error": ..., "hint": ...}. The error string is the one written for
-// a person to read, unlike the hint, so it becomes the exception's message.
+// a person to read, unlike the hint, which is for an agent and names API paths, so only the error
+// becomes the exception's message. Live mode's tool results append the hint separately.
 internal fun symphonyErrorMessage(code: Int, body: String): String {
     val error = try {
         JSONObject(body).optString("error")
@@ -276,4 +360,10 @@ internal fun symphonyErrorMessage(code: Int, body: String): String {
         ""
     }
     return error.ifBlank { "Symphony answered $code" }
+}
+
+internal fun symphonyErrorHint(body: String): String = try {
+    (JSONObject(body).opt("hint") as? String).orEmpty()
+} catch (_: JSONException) {
+    ""
 }

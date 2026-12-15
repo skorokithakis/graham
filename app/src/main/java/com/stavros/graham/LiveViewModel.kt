@@ -8,6 +8,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
@@ -15,6 +16,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import org.json.JSONArray
 import org.json.JSONObject
@@ -62,8 +64,9 @@ private val ASK_STAVROBOT_DECLARATION = GeminiFunctionDeclaration(
     description = "Ask the user's assistant Stavrobot about the user, their data or memory, or " +
         "to perform an action that has no direct tool, such as calling or messaging someone, " +
         "navigating or reading the user's location. Also use it when a direct timer, alarm, music " +
-        "or Symphony tool needs a detail only Stavrobot knows, before you call that tool. Pass " +
-        "the user's request in full. The result is Stavrobot's answer to read back to the user.",
+        "or Symphony mode tool needs a detail only Stavrobot knows, before you call that tool. Do " +
+        "not use it to manage Symphony tickets; use the symphony_ tools instead. Pass the user's " +
+        "request in full. The result is Stavrobot's answer to read back to the user.",
     parameters = JSONObject()
         .put("type", "object")
         .put(
@@ -279,13 +282,15 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
     }
 
     private fun liveFunctionDeclarations(): List<GeminiFunctionDeclaration> =
-        listOf(ASK_STAVROBOT_DECLARATION, GET_CURRENT_TIME_DECLARATION) + directTools.map { tool ->
-            GeminiFunctionDeclaration(
-                name = tool.name,
-                description = tool.description,
-                parameters = tool.parameters,
-            )
-        }
+        listOf(ASK_STAVROBOT_DECLARATION, GET_CURRENT_TIME_DECLARATION) +
+            liveSymphonyFunctionDeclarations() +
+            directTools.map { tool ->
+                GeminiFunctionDeclaration(
+                    name = tool.name,
+                    description = tool.description,
+                    parameters = tool.parameters,
+                )
+            }
 
     private fun handleToolCall(generation: Int, id: String, name: String, arguments: JSONObject) {
         if (generation != runGeneration || _state.value != LiveState.Live) return
@@ -296,6 +301,10 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
         }
         if (name == "get_current_time") {
             geminiClient?.sendToolResponse(id, name, currentLocalTime())
+            return
+        }
+        if (name in LIVE_SYMPHONY_TOOL_NAMES) {
+            launchToolJob(id) { runSymphonyTool(generation, id, name, arguments) }
             return
         }
         val tool = directToolsByName[name]
@@ -311,7 +320,9 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
             try {
                 block()
             } finally {
-                toolJobs.remove(id)
+                // An old cancelled job whose waiting-tone cleanup outlives Stop must not untrack a
+                // newer job with the same call id.
+                if (toolJobs[id] === coroutineContext[Job]) toolJobs.remove(id)
             }
         }
         toolJobs[id] = job
@@ -371,10 +382,8 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
             geminiClient?.sendToolResponse(id, name, "No request was given to Stavrobot.")
             return
         }
-        val waitingToneJob = if (settings.tonesEnabled) launch { TonePlayer.playWaitingTone() } else null
         try {
-            val result = sendChatMessage(message) { }
-            waitingToneJob?.cancelAndJoin()
+            val result = runWithWaitingTone { sendChatMessage(message) { } }
             currentCoroutineContext().ensureActive()
             if (generation != runGeneration || _state.value != LiveState.Live) return
             val ending = result.ending
@@ -394,7 +403,6 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
             }
         } catch (exception: Exception) {
             currentCoroutineContext().ensureActive()
-            waitingToneJob?.cancelAndJoin()
             if (exception is CancellationException) throw exception
             if (generation != runGeneration || _state.value != LiveState.Live) return
             // A failed Stavrobot request is reported to Gemini as the tool's result, as a failed
@@ -405,6 +413,48 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
                 name,
                 exception.message ?: "The request to Stavrobot failed.",
             )
+        }
+    }
+
+    private suspend fun CoroutineScope.runSymphonyTool(
+        generation: Int,
+        id: String,
+        name: String,
+        arguments: JSONObject,
+    ) {
+        if (generation != runGeneration || _state.value != LiveState.Live) return
+        val result = try {
+            runWithWaitingTone { executeLiveSymphonyTool(name, arguments, settings) }
+        } catch (exception: CancellationException) {
+            throw exception
+        } catch (exception: Exception) {
+            currentCoroutineContext().ensureActive()
+            if (generation != runGeneration || _state.value != LiveState.Live) return
+            // A failed Symphony request is reported to Gemini as the tool's result, like a failed
+            // Stavrobot request, so the model can tell the user what the daemon said and Live goes
+            // on. The daemon's hint is appended only here, because it names API paths that help the
+            // model act but would clutter a spoken error in Symphony voice mode.
+            val message = exception.message ?: "The Symphony request failed."
+            val hint = (exception as? SymphonyApiException)?.hint
+            if (hint.isNullOrBlank()) message else "$message $hint"
+        }
+        currentCoroutineContext().ensureActive()
+        if (generation != runGeneration || _state.value != LiveState.Live) return
+        geminiClient?.sendToolResponse(id, name, result)
+    }
+
+    // Runs a tool request under the waiting tone, whose end says the wait is over. The tone is
+    // cancelled and joined before the caller uses the result or reports an error, so the reply or
+    // the error tone cannot overlap it; NonCancellable lets a cancelled tool still fade the tone out
+    // instead of skipping its cleanup.
+    private suspend fun <T> CoroutineScope.runWithWaitingTone(block: suspend () -> T): T {
+        val waitingToneJob = if (settings.tonesEnabled) launch { TonePlayer.playWaitingTone() } else null
+        return try {
+            block()
+        } finally {
+            if (waitingToneJob != null) {
+                withContext(NonCancellable) { waitingToneJob.cancelAndJoin() }
+            }
         }
     }
 
