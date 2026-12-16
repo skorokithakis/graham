@@ -43,6 +43,7 @@ fun SettingsScreen(onSave: () -> Unit) {
     var sonioxVoice by remember { mutableStateOf(settings.sonioxVoice) }
     var geminiApiKey by remember { mutableStateOf(settings.geminiApiKey) }
     var geminiVoice by remember { mutableStateOf(settings.geminiVoice) }
+    var geminiModel by remember { mutableStateOf(settings.geminiModel) }
     var liveSystemInstruction by remember { mutableStateOf(settings.liveSystemInstruction) }
     var liveSpeechSpeed by remember { mutableFloatStateOf(settings.liveSpeechSpeed) }
     var symphonyBaseUrl by remember { mutableStateOf(settings.symphonyBaseUrl) }
@@ -165,6 +166,14 @@ fun SettingsScreen(onSave: () -> Unit) {
         )
 
         OutlinedTextField(
+            value = geminiModel,
+            onValueChange = { geminiModel = it },
+            label = { Text("Gemini model") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+        )
+
+        OutlinedTextField(
             value = liveSystemInstruction,
             onValueChange = { liveSystemInstruction = it },
             label = { Text("Live system instruction") },
@@ -256,6 +265,7 @@ fun SettingsScreen(onSave: () -> Unit) {
                 settings.sonioxVoice = sonioxVoice
                 settings.geminiApiKey = geminiApiKey
                 settings.geminiVoice = geminiVoice
+                settings.geminiModel = geminiModel
                 settings.liveSystemInstruction = liveSystemInstruction
                 settings.liveSpeechSpeed = liveSpeechSpeed
                 settings.symphonyBaseUrl = symphonyBaseUrl

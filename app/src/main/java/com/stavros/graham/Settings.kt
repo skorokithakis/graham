@@ -12,6 +12,7 @@ private const val KEY_SONIOX_REGION = "sonioxRegion"
 private const val KEY_SONIOX_VOICE = "sonioxVoice"
 private const val KEY_GEMINI_API_KEY = "geminiApiKey"
 private const val KEY_GEMINI_VOICE = "geminiVoice"
+private const val KEY_GEMINI_MODEL = "geminiModel"
 private const val KEY_SYMPHONY_BASE_URL = "symphonyBaseUrl"
 private const val KEY_SYMPHONY_API_TOKEN = "symphonyApiToken"
 private const val KEY_SPOTIFY_CLIENT_ID = "spotifyClientId"
@@ -36,6 +37,7 @@ const val DEFAULT_SONIOX_REGION = "eu"
 const val DEFAULT_SONIOX_VOICE = "Sebastian"
 const val DEFAULT_GEMINI_API_KEY = ""
 const val DEFAULT_GEMINI_VOICE = "Zephyr"
+const val DEFAULT_GEMINI_MODEL = "gemini-live-1"
 const val DEFAULT_SYMPHONY_BASE_URL = ""
 const val DEFAULT_SYMPHONY_API_TOKEN = ""
 const val DEFAULT_SPOTIFY_CLIENT_ID = ""
@@ -113,6 +115,10 @@ class Settings(context: Context) {
     var geminiVoice: String
         get() = prefs.getString(KEY_GEMINI_VOICE, DEFAULT_GEMINI_VOICE) ?: DEFAULT_GEMINI_VOICE
         set(value) = prefs.edit().putString(KEY_GEMINI_VOICE, value).apply()
+
+    var geminiModel: String
+        get() = prefs.getString(KEY_GEMINI_MODEL, DEFAULT_GEMINI_MODEL) ?: DEFAULT_GEMINI_MODEL
+        set(value) = prefs.edit().putString(KEY_GEMINI_MODEL, value).apply()
 
     var symphonyBaseUrl: String
         get() = prefs.getString(KEY_SYMPHONY_BASE_URL, DEFAULT_SYMPHONY_BASE_URL) ?: DEFAULT_SYMPHONY_BASE_URL

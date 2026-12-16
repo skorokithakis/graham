@@ -220,6 +220,7 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
 
             val client = GeminiLiveClient(
                 apiKey = settings.geminiApiKey,
+                model = settings.geminiModel,
                 voice = settings.geminiVoice,
                 systemInstruction = settings.liveSystemInstruction,
                 functionDeclarations = liveFunctionDeclarations(),

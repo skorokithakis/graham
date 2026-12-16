@@ -21,7 +21,9 @@ private const val TAG = "GeminiLiveClient"
 private const val ENDPOINT =
     "wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent"
 
-private const val MODEL = "models/gemini-4-live"
+// The setup message names the model by its resource path, while the setting accepts the bare name
+// as well.
+private const val MODEL_PREFIX = "models/"
 
 // The Live API takes 16 kHz mono 16-bit PCM from the client and answers with 24 kHz mono 16-bit
 // PCM; the input's rate is declared in the mime type of every chunk.
@@ -32,6 +34,8 @@ private const val INPUT_AUDIO_MIME_TYPE = "audio/pcm;rate=16000"
 private val AUTHENTICATION_REFUSED_CODES = setOf(401, 403)
 
 private const val NO_KEY_MESSAGE = "Gemini API key is not set"
+
+private const val NO_MODEL_MESSAGE = "Gemini model is not set"
 
 // The range of printable ASCII characters, without the space. The key travels as an HTTP header,
 // where a control character or anything outside ASCII makes the request invalid, and OkHttp
@@ -127,6 +131,8 @@ interface GeminiLiveListener {
  *
  * @param apiKey the Gemini API key, sent as a header. A blank or unusable one ends through
  * [GeminiLiveListener.onFailure] before any connection is opened.
+ * @param model the Live model to open the session on, with or without a leading `models/`. A blank
+ * one ends through [GeminiLiveListener.onFailure] before any connection is opened.
  * @param voice the prebuilt voice the model speaks with.
  * @param systemInstruction what the model is told about the conversation, sent with the setup.
  * @param functionDeclarations the functions the model may call, or an empty list for a session
@@ -134,12 +140,19 @@ interface GeminiLiveListener {
  */
 class GeminiLiveClient(
     apiKey: String,
+    model: String,
     private val voice: String,
     private val systemInstruction: String,
     private val functionDeclarations: List<GeminiFunctionDeclaration>,
     private val listener: GeminiLiveListener,
 ) : WebSocketListener() {
     private val apiKey = apiKey.trim()
+
+    // A blank name stays blank so the check below can refuse it; prefixing it would turn it into a
+    // path that looks set.
+    private val model = model.trim().let { name ->
+        if (name.isEmpty()) name else MODEL_PREFIX + name.removePrefix(MODEL_PREFIX)
+    }
 
     // The socket of the connection in progress. OkHttp calls the listener on its own threads while
     // the owner sends from the recording thread, and may call it before the constructor has
@@ -164,6 +177,7 @@ class GeminiLiveClient(
     init {
         when {
             apiKey.isBlank() -> fail(NO_KEY_MESSAGE)
+            model.isBlank() -> fail(NO_MODEL_MESSAGE)
             apiKey.any { character -> character.code !in PRINTABLE_ASCII_FIRST..PRINTABLE_ASCII_LAST } ->
                 fail(INVALID_KEY_MESSAGE)
             else -> {
@@ -258,7 +272,7 @@ class GeminiLiveClient(
 
     private fun setupMessage(): String {
         val setup = JSONObject()
-            .put("model", MODEL)
+            .put("model", model)
             .put(
                 "generationConfig",
                 JSONObject()
