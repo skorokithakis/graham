@@ -467,7 +467,7 @@ class LiveViewModel(application: Application) : ConversationViewModelBase(applic
         }
         // The settings are read on every call, like the Symphony tools', so a change saved while
         // Live is running applies to the next question. The model is passed unchanged.
-        val client = ClaudeClient(apiKey, settings.claudeModel)
+        val client = ClaudeClient(apiKey, settings.claudeModel, settings.anthropicBaseUrl)
         val answer = try {
             runWithWaitingTone { client.ask(question) }
         } catch (exception: CancellationException) {

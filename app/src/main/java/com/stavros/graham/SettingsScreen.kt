@@ -44,6 +44,7 @@ fun SettingsScreen(onSave: () -> Unit) {
     var geminiApiKey by remember { mutableStateOf(settings.geminiApiKey) }
     var geminiVoice by remember { mutableStateOf(settings.geminiVoice) }
     var geminiModel by remember { mutableStateOf(settings.geminiModel) }
+    var anthropicBaseUrl by remember { mutableStateOf(settings.anthropicBaseUrl) }
     var anthropicApiKey by remember { mutableStateOf(settings.anthropicApiKey) }
     var claudeModel by remember { mutableStateOf(settings.claudeModel) }
     var liveSystemInstruction by remember { mutableStateOf(settings.liveSystemInstruction) }
@@ -203,6 +204,15 @@ fun SettingsScreen(onSave: () -> Unit) {
         SectionHeading("Claude (Live mode)")
 
         OutlinedTextField(
+            value = anthropicBaseUrl,
+            onValueChange = { anthropicBaseUrl = it },
+            label = { Text("Anthropic base URL") },
+            supportingText = { Text("The API's address; the app adds /v1/messages") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+        )
+
+        OutlinedTextField(
             value = anthropicApiKey,
             onValueChange = { anthropicApiKey = it },
             label = { Text("Anthropic API key") },
@@ -289,6 +299,7 @@ fun SettingsScreen(onSave: () -> Unit) {
                 settings.geminiApiKey = geminiApiKey
                 settings.geminiVoice = geminiVoice
                 settings.geminiModel = geminiModel
+                settings.anthropicBaseUrl = anthropicBaseUrl
                 settings.anthropicApiKey = anthropicApiKey
                 settings.claudeModel = claudeModel
                 settings.liveSystemInstruction = liveSystemInstruction

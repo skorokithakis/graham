@@ -13,6 +13,7 @@ private const val KEY_SONIOX_VOICE = "sonioxVoice"
 private const val KEY_GEMINI_API_KEY = "geminiApiKey"
 private const val KEY_GEMINI_VOICE = "geminiVoice"
 private const val KEY_GEMINI_MODEL = "geminiModel"
+private const val KEY_ANTHROPIC_BASE_URL = "anthropicBaseUrl"
 private const val KEY_ANTHROPIC_API_KEY = "anthropicApiKey"
 private const val KEY_CLAUDE_MODEL = "claudeModel"
 private const val KEY_SYMPHONY_BASE_URL = "symphonyBaseUrl"
@@ -40,6 +41,7 @@ const val DEFAULT_SONIOX_VOICE = "Sebastian"
 const val DEFAULT_GEMINI_API_KEY = ""
 const val DEFAULT_GEMINI_VOICE = "Zephyr"
 const val DEFAULT_GEMINI_MODEL = "gemini-live-1"
+const val DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 const val DEFAULT_ANTHROPIC_API_KEY = ""
 // Sent to the Messages API exactly as stored, with no alias resolution: the user chose the literal
 // name, knowing the API may reject it.
@@ -130,6 +132,13 @@ class Settings(context: Context) {
     var geminiModel: String
         get() = prefs.getString(KEY_GEMINI_MODEL, DEFAULT_GEMINI_MODEL) ?: DEFAULT_GEMINI_MODEL
         set(value) = prefs.edit().putString(KEY_GEMINI_MODEL, value).apply()
+
+    // A blank value falls back to the default API address, as the Live system instruction does,
+    // so clearing the field cannot leave ask_claude with nowhere to send the question.
+    var anthropicBaseUrl: String
+        get() = prefs.getString(KEY_ANTHROPIC_BASE_URL, DEFAULT_ANTHROPIC_BASE_URL)
+            ?.takeIf { it.isNotBlank() } ?: DEFAULT_ANTHROPIC_BASE_URL
+        set(value) = prefs.edit().putString(KEY_ANTHROPIC_BASE_URL, value).apply()
 
     var anthropicApiKey: String
         get() = prefs.getString(KEY_ANTHROPIC_API_KEY, DEFAULT_ANTHROPIC_API_KEY)

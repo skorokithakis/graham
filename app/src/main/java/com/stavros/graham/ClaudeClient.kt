@@ -2,6 +2,8 @@ package com.stavros.graham
 
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -13,7 +15,6 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
-private const val CLAUDE_MESSAGES_URL = "https://api.anthropic.com/v1/messages"
 private const val ANTHROPIC_VERSION = "2023-06-01"
 
 // The answer is read aloud by Gemini in a short turn, so an essay would only delay the user.
@@ -41,6 +42,12 @@ private const val PRINTABLE_ASCII_LAST = 0x7E
 
 private const val INVALID_KEY_MESSAGE = "Invalid Anthropic API key"
 
+// The path added to the base URL setting, which may point at the API directly or at a proxy that
+// forwards the same path, including a plain-http local proxy.
+private const val MESSAGES_PATH = "/v1/messages"
+
+private const val INVALID_BASE_URL_MESSAGE = "Invalid Anthropic base URL"
+
 // Claude's text is handed to Gemini to read aloud, and the Live system instruction also forbids
 // Markdown in speech; asking here keeps the answer short even though citations and search results
 // are not forwarded.
@@ -59,8 +66,14 @@ private const val CLAUDE_SYSTEM_PROMPT =
  *
  * @param apiKey the Anthropic API key from Settings, already known to be non-blank.
  * @param model the Claude model name from Settings, sent unchanged with no alias resolution.
+ * @param baseUrl the Anthropic API base URL from Settings; trailing slashes are trimmed and
+ * `/v1/messages` is appended. Http and https are accepted, since a local proxy may be plain http.
  */
-class ClaudeClient(private val apiKey: String, private val model: String) {
+class ClaudeClient(
+    private val apiKey: String,
+    private val model: String,
+    private val baseUrl: String,
+) {
     // Redirects are not followed, so the API key cannot be carried to another host by a 3xx from
     // the API, which answers the messages path itself. Connection failures are not retried either:
     // every response is paid for and may have already reached the API, and the request body is
@@ -96,14 +109,19 @@ class ClaudeClient(private val apiKey: String, private val model: String) {
         ) {
             throw IOException(INVALID_KEY_MESSAGE)
         }
+        val url = messagesUrl()
         val messages = JSONArray().put(JSONObject().put("role", "user").put("content", question))
-        askUntilComplete(messages)
+        askUntilComplete(url, messages)
     }
 
-    private suspend fun askUntilComplete(messages: JSONArray): String {
+    private fun messagesUrl(): HttpUrl =
+        (baseUrl.trim().trimEnd('/') + MESSAGES_PATH).toHttpUrlOrNull()
+            ?: throw IOException(INVALID_BASE_URL_MESSAGE)
+
+    private suspend fun askUntilComplete(url: HttpUrl, messages: JSONArray): String {
         var continuations = 0
         while (true) {
-            val response = requestMessage(messages)
+            val response = requestMessage(url, messages)
             val content = response.optJSONArray("content")
                 ?: throw IOException("Claude returned no content")
             when (response.optString("stop_reason")) {
@@ -135,7 +153,7 @@ class ClaudeClient(private val apiKey: String, private val model: String) {
         }
     }
 
-    private suspend fun requestMessage(messages: JSONArray): JSONObject {
+    private suspend fun requestMessage(url: HttpUrl, messages: JSONArray): JSONObject {
         val body = JSONObject()
             .put("model", model)
             .put("max_tokens", MAXIMUM_TOKENS)
@@ -152,7 +170,7 @@ class ClaudeClient(private val apiKey: String, private val model: String) {
                 ),
             )
         val request = Request.Builder()
-            .url(CLAUDE_MESSAGES_URL)
+            .url(url)
             .header("x-api-key", apiKey)
             .header("anthropic-version", ANTHROPIC_VERSION)
             .post(oneShotJsonBody(body.toString()))
