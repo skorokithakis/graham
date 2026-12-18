@@ -44,6 +44,8 @@ fun SettingsScreen(onSave: () -> Unit) {
     var geminiApiKey by remember { mutableStateOf(settings.geminiApiKey) }
     var geminiVoice by remember { mutableStateOf(settings.geminiVoice) }
     var geminiModel by remember { mutableStateOf(settings.geminiModel) }
+    var anthropicApiKey by remember { mutableStateOf(settings.anthropicApiKey) }
+    var claudeModel by remember { mutableStateOf(settings.claudeModel) }
     var liveSystemInstruction by remember { mutableStateOf(settings.liveSystemInstruction) }
     var liveSpeechSpeed by remember { mutableFloatStateOf(settings.liveSpeechSpeed) }
     var symphonyBaseUrl by remember { mutableStateOf(settings.symphonyBaseUrl) }
@@ -198,6 +200,27 @@ fun SettingsScreen(onSave: () -> Unit) {
             modifier = Modifier.fillMaxWidth(),
         )
 
+        SectionHeading("Claude (Live mode)")
+
+        OutlinedTextField(
+            value = anthropicApiKey,
+            onValueChange = { anthropicApiKey = it },
+            label = { Text("Anthropic API key") },
+            supportingText = { Text("Used by Live mode's ask_claude tool") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            // The key buys Messages API requests on the user's account, so it must not sit readable on screen.
+            visualTransformation = PasswordVisualTransformation(),
+        )
+
+        OutlinedTextField(
+            value = claudeModel,
+            onValueChange = { claudeModel = it },
+            label = { Text("Claude model") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+        )
+
         SectionHeading("Symphony")
 
         OutlinedTextField(
@@ -266,6 +289,8 @@ fun SettingsScreen(onSave: () -> Unit) {
                 settings.geminiApiKey = geminiApiKey
                 settings.geminiVoice = geminiVoice
                 settings.geminiModel = geminiModel
+                settings.anthropicApiKey = anthropicApiKey
+                settings.claudeModel = claudeModel
                 settings.liveSystemInstruction = liveSystemInstruction
                 settings.liveSpeechSpeed = liveSpeechSpeed
                 settings.symphonyBaseUrl = symphonyBaseUrl
