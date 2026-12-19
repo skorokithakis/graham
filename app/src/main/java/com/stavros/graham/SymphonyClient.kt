@@ -213,7 +213,10 @@ class SymphonyClient(baseUrl: String, apiToken: String) {
         runTicketAction(ticketId, "done")
     }
 
-    /** Applies one state action from the ticket's `allowed_actions` and returns its new state. */
+    /**
+     * Applies one action sent through `/actions` (`done`, `park`) and returns the ticket's new
+     * state. Starting a ticket has its own endpoint in [startTicket].
+     */
     suspend fun runTicketAction(ticketId: String, action: String): String =
         withContext(Dispatchers.IO) {
             val ticket = JSONObject(
@@ -221,6 +224,20 @@ class SymphonyClient(baseUrl: String, apiToken: String) {
                     apiUrl("tickets", ticketId, "actions"),
                     JSONObject().put("action", action).toString(),
                 ),
+            )
+            ticket.getString("state")
+        }
+
+    /**
+     * Starts the ticket's agent and returns the ticket's new state.
+     *
+     * Starting has its own endpoint that returns the ticket detail rather than an action of
+     * `/actions`, which is why it is not just another name passed to [runTicketAction].
+     */
+    suspend fun startTicket(ticketId: String): String =
+        withContext(Dispatchers.IO) {
+            val ticket = JSONObject(
+                post(apiUrl("tickets", ticketId, "start"), JSONObject().toString()),
             )
             ticket.getString("state")
         }
