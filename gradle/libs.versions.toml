@@ -7,6 +7,8 @@ activityCompose = "1.9.3"
 lifecycleViewmodelCompose = "2.8.7"
 okhttp = "4.12.0"
 markdownRenderer = "0.27.0"
+junit = "4.13.2"
+json = "20240303"
 # Media3 1.10 and later need compileSdk 36; 1.9.4 is the newest that builds with compileSdk 35.
 media3 = "1.9.4"
 
@@ -23,6 +25,8 @@ okhttp = { group = "com.squareup.okhttp3", name = "okhttp", version.ref = "okhtt
 markdown-renderer-m3 = { group = "com.mikepenz", name = "multiplatform-markdown-renderer-m3", version.ref = "markdownRenderer" }
 media3-exoplayer = { group = "androidx.media3", name = "media3-exoplayer", version.ref = "media3" }
 media3-datasource-okhttp = { group = "androidx.media3", name = "media3-datasource-okhttp", version.ref = "media3" }
+junit = { group = "junit", name = "junit", version.ref = "junit" }
+json = { group = "org.json", name = "json", version.ref = "json" }
 
 [plugins]
 android-application = { id = "com.android.application", version.ref = "agp" }

@@ -69,4 +69,6 @@ dependencies {
     implementation(libs.markdown.renderer.m3)
     implementation(files("libs/sherpa-onnx-1.12.32.aar"))
     debugImplementation(libs.compose.ui.tooling)
+    testImplementation(libs.junit)
+    testImplementation(libs.json)
 }

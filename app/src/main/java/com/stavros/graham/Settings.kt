@@ -13,6 +13,8 @@ private const val KEY_SONIOX_VOICE = "sonioxVoice"
 private const val KEY_GEMINI_API_KEY = "geminiApiKey"
 private const val KEY_GEMINI_VOICE = "geminiVoice"
 private const val KEY_GEMINI_MODEL = "geminiModel"
+private const val KEY_HOME_COMMAND_CATALOGUE = "homeCommandCatalogue"
+private const val KEY_HOME_COMMAND_URL = "homeCommandUrl"
 private const val KEY_ANTHROPIC_BASE_URL = "anthropicBaseUrl"
 private const val KEY_ANTHROPIC_API_KEY = "anthropicApiKey"
 private const val KEY_CLAUDE_MODEL = "claudeModel"
@@ -41,6 +43,8 @@ const val DEFAULT_SONIOX_VOICE = "Sebastian"
 const val DEFAULT_GEMINI_API_KEY = ""
 const val DEFAULT_GEMINI_VOICE = "Zephyr"
 const val DEFAULT_GEMINI_MODEL = "gemini-live-1"
+const val DEFAULT_HOME_COMMAND_CATALOGUE = ""
+const val DEFAULT_HOME_COMMAND_URL = ""
 const val DEFAULT_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 const val DEFAULT_ANTHROPIC_API_KEY = ""
 // Sent to the Messages API exactly as stored, with no alias resolution: the user chose the literal
@@ -65,7 +69,9 @@ const val DEFAULT_LIVE_SYSTEM_INSTRUCTION =
     "You are the voice of the user's assistant on their phone. Answer simple conversation " +
         "directly yourself. Use your direct tools for timers, alarms, music, the current time and " +
         "date, switching to Symphony voice mode with start_symphony, and managing Symphony " +
-        "tickets. Use the symphony_ tools for Symphony tickets, not ask_stavrobot; call " +
+        "tickets. Use the home tools, when they are offered, for lights, devices, automation, " +
+        "waking the computer and opening the building door; otherwise ask Stavrobot for home " +
+        "control. Use the symphony_ tools for Symphony tickets, not ask_stavrobot; call " +
         "symphony_list_projects when you need a ticket's project repo_url, and create tickets " +
         "started unless the user asks for a draft. Before calling symphony_create_ticket, read " +
         "back the title, project and description to the user; before calling " +
@@ -141,6 +147,18 @@ class Settings(context: Context) {
     var geminiModel: String
         get() = prefs.getString(KEY_GEMINI_MODEL, DEFAULT_GEMINI_MODEL) ?: DEFAULT_GEMINI_MODEL
         set(value) = prefs.edit().putString(KEY_GEMINI_MODEL, value).apply()
+
+    // The brain2 /api/commands JSON as pasted by the user; Live mode parses it at each start.
+    var homeCommandCatalogue: String
+        get() = prefs.getString(KEY_HOME_COMMAND_CATALOGUE, DEFAULT_HOME_COMMAND_CATALOGUE)
+            ?: DEFAULT_HOME_COMMAND_CATALOGUE
+        set(value) = prefs.edit().putString(KEY_HOME_COMMAND_CATALOGUE, value).apply()
+
+    // The Gweet send URL, which carries a secret key, so it is never logged.
+    var homeCommandUrl: String
+        get() = prefs.getString(KEY_HOME_COMMAND_URL, DEFAULT_HOME_COMMAND_URL)
+            ?: DEFAULT_HOME_COMMAND_URL
+        set(value) = prefs.edit().putString(KEY_HOME_COMMAND_URL, value).apply()
 
     // A blank value falls back to the default API address, as the Live system instruction does,
     // so clearing the field cannot leave ask_claude with nowhere to send the question.

@@ -68,6 +68,41 @@ or of your bot is shown as a message and marked with the same error tone. A
 foreground service keeps the microphone active if you switch to another app
 mid-conversation.
 
+## Live mode tools
+
+Live mode talks to Gemini Live and gives the model direct tools:
+`ask_stavrobot`, `ask_claude`, `get_current_time`, the `symphony_` ticket tools,
+`hang_up`, `set_timer`, `set_alarm`, `play_song`, `resume_music` and
+`start_symphony`.
+
+When both **Home command catalogue** and **Home command URL** are set in
+Settings and the catalogue parses, Live mode also offers up to seven home tools. The
+catalogue is the brain2 `/api/commands` JSON; only its recognised forms are
+offered, and a form or room it leaves out is absent from the tools. Each call
+is checked against the catalogue before it is sent as one POST to the URL with
+a `command` query parameter and an empty body. Gweet is one-way: a 2xx
+response only means the command was sent, not that it ran. A blank URL or a
+catalogue that does not parse leaves all of them off and Live mode starts
+normally.
+
+| Tool | Arguments | brain2 command |
+| --- | --- | --- |
+| `set_lights` | `room`: available rooms, `all` when all lights are available, or `living room ceiling`; `state`: `on`, `off` | `<room> light <state>`, `all lights <state>`, or `living room ceiling <state>` |
+| `set_light_brightness` | `room`: available dimmable rooms or `living room ceiling`; `percent`: integer from the catalogue range | `<room> light brightness <percent>` or `living room ceiling brightness <percent>` |
+| `set_light_color` | `room`: available colour rooms or `living room ceiling`; `color`: six hex digits | `<room> light color <color>` or `living room ceiling color <color>` |
+| `set_device` | `action`: available device action, such as `tv off`, `printer on` or `vacuum start` | the chosen action |
+| `set_automation` | `room`: available automation rooms or `all` when global automation is available; `state`: `on`, `off` | `<room> automation <state>` or `automation <state>` |
+| `wake_computer` | none | `computer wake` |
+| `open_building_door` | none | `building door open` |
+
+`living room` is the small lamp and `living room ceiling` is the separate
+ceiling light. `set_automation` with room `all` leaves the middle bathroom
+alone. Printer off is never offered or accepted, because brain2 needs two off
+commands within 15 seconds to shut the printer down, and the removed bedroom
+projector is not exposed. `open_building_door` is the only command offered
+outside the catalogue, and only while the catalogue is available. There is no
+goodnight tool.
+
 ## Setup
 
 ### Model files
@@ -102,6 +137,10 @@ In the app, open the drawer and tap **Settings** to configure:
 - **Contacts that are called without asking**: One contact display name per
   line; `call_contact` calls these at once and asks before calling any other
   contact.
+- **Home command catalogue**: The brain2 `/api/commands` JSON. Settings shows
+  how many command forms were recognised, or why the text was rejected.
+- **Home command URL**: The secret Gweet URL that Live home tools POST commands
+  to.
 
 There are also built-in **About** and **Model status** screens so you can verify
 the speech detection assets are installed correctly.

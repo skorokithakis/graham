@@ -44,6 +44,8 @@ fun SettingsScreen(onSave: () -> Unit) {
     var geminiApiKey by remember { mutableStateOf(settings.geminiApiKey) }
     var geminiVoice by remember { mutableStateOf(settings.geminiVoice) }
     var geminiModel by remember { mutableStateOf(settings.geminiModel) }
+    var homeCommandCatalogue by remember { mutableStateOf(settings.homeCommandCatalogue) }
+    var homeCommandUrl by remember { mutableStateOf(settings.homeCommandUrl) }
     var anthropicBaseUrl by remember { mutableStateOf(settings.anthropicBaseUrl) }
     var anthropicApiKey by remember { mutableStateOf(settings.anthropicApiKey) }
     var claudeModel by remember { mutableStateOf(settings.claudeModel) }
@@ -201,6 +203,41 @@ fun SettingsScreen(onSave: () -> Unit) {
             modifier = Modifier.fillMaxWidth(),
         )
 
+        SectionHeading("Home (Live mode)")
+
+        val catalogueStatus = remember(homeCommandCatalogue) {
+            when (val result = parseHomeCommandCatalogue(homeCommandCatalogue)) {
+                HomeCommandCatalogueParseResult.Blank -> null
+                is HomeCommandCatalogueParseResult.Parsed ->
+                    "${result.catalogue.recognisedFormCount} commands recognised"
+                is HomeCommandCatalogueParseResult.Invalid -> result.reason
+            }
+        }
+        val catalogueSupportingText: (@Composable () -> Unit)? = if (catalogueStatus == null) {
+            null
+        } else {
+            { Text(catalogueStatus) }
+        }
+
+        OutlinedTextField(
+            value = homeCommandCatalogue,
+            onValueChange = { homeCommandCatalogue = it },
+            label = { Text("Home command catalogue") },
+            supportingText = catalogueSupportingText,
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 4,
+        )
+
+        OutlinedTextField(
+            value = homeCommandUrl,
+            onValueChange = { homeCommandUrl = it },
+            label = { Text("Home command URL") },
+            modifier = Modifier.fillMaxWidth(),
+            singleLine = true,
+            // The Gweet URL contains a secret key and must not sit readable on screen.
+            visualTransformation = PasswordVisualTransformation(),
+        )
+
         SectionHeading("Claude (Live mode)")
 
         OutlinedTextField(
@@ -299,6 +336,8 @@ fun SettingsScreen(onSave: () -> Unit) {
                 settings.geminiApiKey = geminiApiKey
                 settings.geminiVoice = geminiVoice
                 settings.geminiModel = geminiModel
+                settings.homeCommandCatalogue = homeCommandCatalogue
+                settings.homeCommandUrl = homeCommandUrl
                 settings.anthropicBaseUrl = anthropicBaseUrl
                 settings.anthropicApiKey = anthropicApiKey
                 settings.claudeModel = claudeModel
