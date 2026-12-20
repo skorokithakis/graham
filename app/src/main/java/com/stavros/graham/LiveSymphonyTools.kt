@@ -29,7 +29,8 @@ internal fun liveSymphonyFunctionDeclarations(): List<GeminiFunctionDeclaration>
             "general, call this without a state filter and pick unread or Needs Input tickets, " +
             "then read each one with symphony_read_ticket and summarize its last agent comment. " +
             "Can filter by state and by search words. Returns each ticket's id, title, state, " +
-            "project and unread flag.",
+            "project and unread flag. Ticket IDs are only for tool calls; never say them to the " +
+            "user. Refer to a ticket by its title.",
         parameters = JSONObject()
             .put("type", "object")
             .put(
@@ -89,7 +90,8 @@ internal fun liveSymphonyFunctionDeclarations(): List<GeminiFunctionDeclaration>
             "ask_stavrobot. Call symphony_list_projects first when you need the project's " +
             "repo_url. Before calling this tool, read the title, project and description back " +
             "to the user and wait for their spoken yes. Starts the ticket unless the user asks " +
-            "for a draft.",
+            "for a draft. Ticket IDs are only for tool calls; never say them to the user. Refer " +
+            "to a ticket by its title.",
         parameters = JSONObject()
             .put("type", "object")
             .put(
