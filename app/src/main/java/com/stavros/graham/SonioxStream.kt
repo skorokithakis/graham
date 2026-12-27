@@ -210,10 +210,13 @@ class SonioxStream(
     }
 
     companion object {
-        // One client with OkHttp's defaults for every stream. The read timeout only covers the
-        // handshake, where it bounds the wait for the server's response to the upgrade: OkHttp
-        // takes the socket's read timeout off once the upgrade has succeeded, so a stream that
-        // is silent while the user is not speaking is never cut off.
-        private val httpClient = OkHttpClient()
+        // One client for every stream. Connection-failure retries are off because a failed stream
+        // is reported to the owner and is not reconnected automatically. The read timeout only
+        // covers the handshake, where it bounds the wait for the server's response to the upgrade:
+        // OkHttp takes the socket's read timeout off once the upgrade has succeeded, so a stream
+        // that is silent while the user is not speaking is never cut off.
+        private val httpClient = OkHttpClient.Builder()
+            .retryOnConnectionFailure(false)
+            .build()
     }
 }

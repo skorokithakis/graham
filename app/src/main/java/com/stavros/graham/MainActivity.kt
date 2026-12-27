@@ -42,7 +42,6 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.res.painterResource
-import androidx.lifecycle.viewmodel.compose.viewModel
 import kotlinx.coroutines.launch
 
 enum class NavigationDestination(val label: String) {
@@ -60,8 +59,8 @@ class MainActivity : ComponentActivity() {
     private val symphonyViewModel: SymphonyViewModel by viewModels()
 
     // The same instance the Conversation screen renders, so a voice command can be dropped while
-    // Live mode is running and settings changes reach the chat client Live mode uses for Stavrobot.
-    private val liveViewModel: LiveViewModel by viewModels()
+    // the native conversation is running and its resource cleanup is shared with the activity.
+    private val colloquyViewModel: ColloquyViewModel by viewModels()
 
     // Lives in the activity rather than a ViewModel so it is dropped on recreation, which is
     // what makes a single trigger fire once.
@@ -81,25 +80,20 @@ class MainActivity : ComponentActivity() {
         if (savedInstanceState == null) {
             handleVoiceCommand(intent.action)
         }
-        // The logs hold the audio of the replies the messages keep for replay, and the view model
-        // survives a recreation with those messages, so deleting them then would break every
-        // replay button. Only a start without saved state begins a conversation from nothing.
-        if (savedInstanceState == null) {
-            File(cacheDir, "audio_logs").deleteRecursively()
-        }
+        // Earlier releases kept recordings of speech and replies here for replay; nothing reads
+        // them now, so delete them at launch.
+        File(cacheDir, "audio_logs").deleteRecursively()
         enableEdgeToEdge()
         val activityWindow = window
         setContent {
             MaterialTheme {
                 Surface(modifier = Modifier.fillMaxSize()) {
                     var currentDestination by remember { mutableStateOf(NavigationDestination.Conversation) }
-                    val conversationViewModel: ConversationViewModel = viewModel()
-                    val conversationState by conversationViewModel.state.collectAsState()
-                    val liveState by liveViewModel.state.collectAsState()
+                    val colloquyState by colloquyViewModel.state.collectAsState()
                     val voiceCommandRequested by voiceCommandPending
                     val symphonyStartRequested by symphonyStartPending
 
-                    // The trigger may arrive while another destination is showing. ConversationScreen
+                    // The trigger may arrive while another destination is showing. ColloquyScreen
                     // only exists on the Conversation destination and is what consumes the trigger,
                     // so route there first.
                     LaunchedEffect(voiceCommandRequested) {
@@ -111,10 +105,8 @@ class MainActivity : ComponentActivity() {
 
                     // Keep the screen on only while the app is actively doing something, so the
                     // normal screen timeout applies when the user isn't interacting.
-                    LaunchedEffect(conversationState, liveState) {
-                        val conversationActive = conversationState != ConversationState.Idle ||
-                            liveState != LiveState.Idle
-                        if (conversationActive) {
+                    LaunchedEffect(colloquyState) {
+                        if (colloquyState != ColloquyState.Idle) {
                             activityWindow.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
                         } else {
                             activityWindow.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
@@ -143,8 +135,7 @@ class MainActivity : ComponentActivity() {
                                         selected = currentDestination == destination,
                                         onClick = {
                                             if (destination != NavigationDestination.Conversation) {
-                                                conversationViewModel.stopConversation()
-                                                liveViewModel.stopConversation()
+                                                colloquyViewModel.stopConversation()
                                             }
                                             symphonyStartPending.value = false
                                             currentDestination = destination
@@ -181,12 +172,8 @@ class MainActivity : ComponentActivity() {
                                     },
                                     actions = {
                                         IconButton(
-                                            onClick = {
-                                                conversationViewModel.clearMessages()
-                                                liveViewModel.clearMessages()
-                                            },
-                                            enabled = conversationState == ConversationState.Idle &&
-                                                liveState == LiveState.Idle,
+                                            onClick = { colloquyViewModel.clearMessages() },
+                                            enabled = colloquyState == ColloquyState.Idle,
                                         ) {
                                             Icon(
                                                 imageVector = Icons.Filled.Delete,
@@ -199,12 +186,12 @@ class MainActivity : ComponentActivity() {
                         ) { innerPadding ->
                             Surface(modifier = Modifier.padding(innerPadding)) {
                                 when (currentDestination) {
-                                    NavigationDestination.Conversation -> ConversationScreen(
-                                        conversationViewModel = conversationViewModel,
-                                        liveViewModel = liveViewModel,
+                                    NavigationDestination.Conversation -> ColloquyScreen(
+                                        colloquyViewModel = colloquyViewModel,
                                         autoStartRequested = voiceCommandRequested,
                                         onAutoStartConsumed = { voiceCommandPending.value = false },
                                         onStartSymphony = {
+                                            colloquyViewModel.stopConversation()
                                             symphonyStartPending.value = true
                                             currentDestination = NavigationDestination.Symphony
                                         },
@@ -215,8 +202,6 @@ class MainActivity : ComponentActivity() {
                                     )
                                     NavigationDestination.Settings -> SettingsScreen(
                                         onSave = {
-                                            conversationViewModel.reloadSettings()
-                                            liveViewModel.reloadSettings()
                                             currentDestination = NavigationDestination.Conversation
                                         },
                                     )
@@ -238,14 +223,14 @@ class MainActivity : ComponentActivity() {
     }
 
     // A voice command during a Symphony run is dropped: it would route away from the Symphony
-    // screen, which disposes it and stops the loop with its foreground service, and the chat turn
-    // it started would then be refused a background service start. The assistant app Middle sent
-    // the one observed, on an earbud press, which is not meant as a chat command while the
-    // hands-free loop is running.
+    // screen, which disposes it and stops the loop with its foreground service, and the Colloquy
+    // session it started would then be refused a background service start. The assistant app
+    // Middle sent the one observed, on an earbud press, which is not meant as a Colloquy command
+    // while the hands-free loop is running.
     private fun handleVoiceCommand(action: String?) {
         if (action != Intent.ACTION_VOICE_COMMAND) return
         if (symphonyViewModel.ui.value.state != SymphonyState.Idle) return
-        if (liveViewModel.state.value != LiveState.Idle) return
+        if (colloquyViewModel.state.value != ColloquyState.Idle) return
         voiceCommandPending.value = true
     }
 }

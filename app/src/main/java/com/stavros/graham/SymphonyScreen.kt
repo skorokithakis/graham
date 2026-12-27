@@ -89,7 +89,7 @@ fun SymphonyScreen(
     val permissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions(),
     ) { results ->
-        // BLUETOOTH_CONNECT is optional, as in chat mode: without it the call-mode setup is
+        // BLUETOOTH_CONNECT is optional, as in Colloquy: without it the call-mode setup is
         // skipped and the recorder stays on the phone's own microphone.
         if (results[Manifest.permission.RECORD_AUDIO] == true) {
             symphonyViewModel.start()
@@ -121,7 +121,7 @@ fun SymphonyScreen(
         }
     }
 
-    // Leaving the screen ends the voice mode, the way leaving a chat conversation ends it: the
+    // Leaving the screen ends the voice mode, the way leaving Colloquy ends it: the
     // microphone, the audio focus and the foreground service must not outlive the screen.
     DisposableEffect(Unit) {
         onDispose { symphonyViewModel.stop() }

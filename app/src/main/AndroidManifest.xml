@@ -13,6 +13,7 @@
     <uses-permission android:name="android.permission.CALL_PHONE" />
     <uses-permission android:name="android.permission.READ_CONTACTS" />
     <uses-permission android:name="com.android.alarm.permission.SET_ALARM" />
+    <uses-feature android:name="android.hardware.telephony" android:required="false" />
 
     <application
         android:allowBackup="true"
@@ -23,13 +24,14 @@
         android:theme="@style/Theme.Graham">
         <!--
           singleTask, not the default standard mode: a second Bluetooth trigger must reach the
-          activity that already owns the recognizer and TTS. A second instance would fight the
-          first one for the microphone, and two AudioRecord readers on one device is undefined.
+          activity that already owns the voice conversation and its foreground service. A second
+          instance would fight the first one for the microphone, and two AudioRecord readers on one
+          device is undefined.
         -->
         <!--
           Every change listed in configChanges is one that would otherwise recreate the activity.
           Recreation keeps the view model, which holds the conversation, but rebuilds the screen,
-          which owns the recorder, the speech player and the Bluetooth manager; the branch of the
+          which owns the media session and the activity's permission launcher; the branch of the
           current state then runs again, so a reply that was being spoken starts over from its
           beginning and listening restarts with a second start tone. Compose reads the new
           configuration itself, and the theme is fixed light, so uiMode needs no handler of its own.

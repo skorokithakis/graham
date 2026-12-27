@@ -15,7 +15,6 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
-import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -34,23 +33,14 @@ fun SettingsScreen(onSave: () -> Unit) {
     val context = LocalContext.current
     val settings = remember { Settings(context) }
 
-    var stavrobotBaseUrl by remember { mutableStateOf(settings.stavrobotBaseUrl) }
-    var apiToken by remember { mutableStateOf(settings.apiToken) }
-    var ttsSpeed by remember { mutableFloatStateOf(settings.ttsSpeed) }
+    var speechSpeed by remember { mutableFloatStateOf(settings.speechSpeed) }
     var tonesEnabled by remember { mutableStateOf(settings.tonesEnabled) }
     var sonioxApiKey by remember { mutableStateOf(settings.sonioxApiKey) }
     var sonioxRegion by remember { mutableStateOf(settings.sonioxRegion) }
-    var sonioxVoice by remember { mutableStateOf(settings.sonioxVoice) }
-    var geminiApiKey by remember { mutableStateOf(settings.geminiApiKey) }
-    var geminiVoice by remember { mutableStateOf(settings.geminiVoice) }
-    var geminiModel by remember { mutableStateOf(settings.geminiModel) }
     var homeCommandCatalogue by remember { mutableStateOf(settings.homeCommandCatalogue) }
     var homeCommandUrl by remember { mutableStateOf(settings.homeCommandUrl) }
-    var anthropicBaseUrl by remember { mutableStateOf(settings.anthropicBaseUrl) }
-    var anthropicApiKey by remember { mutableStateOf(settings.anthropicApiKey) }
-    var claudeModel by remember { mutableStateOf(settings.claudeModel) }
-    var liveSystemInstruction by remember { mutableStateOf(settings.liveSystemInstruction) }
-    var liveSpeechSpeed by remember { mutableFloatStateOf(settings.liveSpeechSpeed) }
+    var colloquyServerAddress by remember { mutableStateOf(settings.colloquyServerAddress) }
+    var colloquyToken by remember { mutableStateOf(settings.colloquyToken) }
     var symphonyBaseUrl by remember { mutableStateOf(settings.symphonyBaseUrl) }
     var symphonyApiToken by remember { mutableStateOf(settings.symphonyApiToken) }
     var spotifyClientId by remember { mutableStateOf(settings.spotifyClientId) }
@@ -72,47 +62,72 @@ fun SettingsScreen(onSave: () -> Unit) {
             style = MaterialTheme.typography.headlineMedium,
         )
 
-        SectionHeading("Stavrobot")
+        SectionHeading("Colloquy")
+
+        // The validation functions throw for an unusable value; the screen shows their message as
+        // the field's supporting text instead of failing when the text changes.
+        val colloquyServerAddressStatus = remember(colloquyServerAddress) {
+            if (colloquyServerAddress.isBlank()) {
+                null
+            } else {
+                try {
+                    colloquySessionUrl(colloquyServerAddress)
+                    null
+                } catch (exception: IllegalArgumentException) {
+                    exception.message
+                }
+            }
+        }
+        val colloquyServerAddressSupportingText: (@Composable () -> Unit) = {
+            Text(
+                colloquyServerAddressStatus
+                    ?: "The server's https or wss origin, without a path; the app adds /session",
+            )
+        }
 
         OutlinedTextField(
-            value = stavrobotBaseUrl,
-            onValueChange = { stavrobotBaseUrl = it },
-            label = { Text("Stavrobot base URL") },
-            supportingText = { Text("The bot's public address; the app adds /v1/chat/completions") },
+            value = colloquyServerAddress,
+            onValueChange = { colloquyServerAddress = it },
+            label = { Text("Colloquy server address") },
+            supportingText = colloquyServerAddressSupportingText,
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
         )
 
+        val colloquyTokenStatus = remember(colloquyToken) {
+            if (colloquyToken.isBlank()) {
+                null
+            } else {
+                try {
+                    checkColloquyToken(colloquyToken)
+                    null
+                } catch (exception: IllegalArgumentException) {
+                    exception.message
+                }
+            }
+        }
+        val colloquyTokenSupportingText: (@Composable () -> Unit) = {
+            Text(colloquyTokenStatus ?: "The private shared token from the server")
+        }
+
         OutlinedTextField(
-            value = apiToken,
-            onValueChange = { apiToken = it },
-            label = { Text("API token") },
+            value = colloquyToken,
+            onValueChange = { colloquyToken = it },
+            label = { Text("Colloquy token") },
+            supportingText = colloquyTokenSupportingText,
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
-            // The token lets the app act as the user on the bot and must not sit readable on screen.
+            // The token authenticates this device to the server and must not sit readable on screen.
             visualTransformation = PasswordVisualTransformation(),
         )
 
-        OutlinedTextField(
-            value = callContactWhitelist,
-            onValueChange = { callContactWhitelist = it },
-            label = { Text("Contacts that are called without asking") },
-            supportingText = {
-                Text(
-                    "One display name per line, spelled as the contact is. call_contact calls " +
-                        "these at once and asks about every other contact first.",
-                )
-            },
-            modifier = Modifier.fillMaxWidth(),
-            minLines = 3,
-        )
-
-        SectionHeading("Soniox (chat mode)")
+        SectionHeading("Soniox")
 
         OutlinedTextField(
             value = sonioxApiKey,
             onValueChange = { sonioxApiKey = it },
             label = { Text("Soniox API key") },
+            supportingText = { Text("Used by Symphony voice mode to transcribe speech") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
         )
@@ -125,85 +140,28 @@ fun SettingsScreen(onSave: () -> Unit) {
             singleLine = true,
         )
 
+        SectionHeading("Symphony")
+
         OutlinedTextField(
-            value = sonioxVoice,
-            onValueChange = { sonioxVoice = it },
-            label = { Text("Soniox voice") },
+            value = symphonyBaseUrl,
+            onValueChange = { symphonyBaseUrl = it },
+            label = { Text("Symphony base URL") },
+            supportingText = { Text("The daemon's address; the app adds /api/v1") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
         )
 
-        Text(text = "TTS speed: ${"%.2f".format(ttsSpeed)}x")
-        Slider(
-            value = ttsSpeed,
-            onValueChange = { raw ->
-                // Snap to the nearest 0.05 increment so the displayed value matches
-                // what will actually be stored.
-                val steps = ((raw - MINIMUM_TTS_SPEED) / 0.05f).roundToInt()
-                ttsSpeed = MINIMUM_TTS_SPEED + steps * 0.05f
-            },
-            valueRange = MINIMUM_TTS_SPEED..MAXIMUM_TTS_SPEED,
-            // 11 internal steps = 12 positions of 0.05 across the 0.7–1.3 range.
-            steps = 11,
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        SectionHeading("Gemini (Live mode)")
-
         OutlinedTextField(
-            value = geminiApiKey,
-            onValueChange = { geminiApiKey = it },
-            label = { Text("Gemini API key") },
-            supportingText = { Text("Used by Live mode, which talks to the Gemini Live API") },
+            value = symphonyApiToken,
+            onValueChange = { symphonyApiToken = it },
+            label = { Text("Symphony API token") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
-            // The key buys the Live API on the user's account, so it must not sit readable on screen.
+            // The token can act as the user on the daemon and must not sit readable on screen.
             visualTransformation = PasswordVisualTransformation(),
         )
 
-        OutlinedTextField(
-            value = geminiVoice,
-            onValueChange = { geminiVoice = it },
-            label = { Text("Gemini voice") },
-            supportingText = { Text("A prebuilt Live API voice, for example Zephyr or Puck") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-        )
-
-        OutlinedTextField(
-            value = geminiModel,
-            onValueChange = { geminiModel = it },
-            label = { Text("Gemini model") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-        )
-
-        OutlinedTextField(
-            value = liveSystemInstruction,
-            onValueChange = { liveSystemInstruction = it },
-            label = { Text("Live system instruction") },
-            modifier = Modifier.fillMaxWidth(),
-            minLines = 4,
-        )
-
-        TextButton(onClick = { liveSystemInstruction = DEFAULT_LIVE_SYSTEM_INSTRUCTION }) {
-            Text("Reset to default")
-        }
-
-        Text(text = "Live speech speed: ${"%.2f".format(liveSpeechSpeed)}x")
-        Slider(
-            value = liveSpeechSpeed,
-            onValueChange = { raw ->
-                val steps = ((raw - MINIMUM_LIVE_SPEECH_SPEED) / 0.05f).roundToInt()
-                liveSpeechSpeed = MINIMUM_LIVE_SPEECH_SPEED + steps * 0.05f
-            },
-            valueRange = MINIMUM_LIVE_SPEECH_SPEED..MAXIMUM_LIVE_SPEECH_SPEED,
-            // 13 internal steps = 14 positions of 0.05 across the 0.8–1.5 range.
-            steps = 13,
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        SectionHeading("Home (Live mode)")
+        SectionHeading("Home")
 
         val catalogueStatus = remember(homeCommandCatalogue) {
             when (val result = parseHomeCommandCatalogue(homeCommandCatalogue)) {
@@ -234,58 +192,7 @@ fun SettingsScreen(onSave: () -> Unit) {
             label = { Text("Home command URL") },
             modifier = Modifier.fillMaxWidth(),
             singleLine = true,
-            // The Gweet URL contains a secret key and must not sit readable on screen.
-            visualTransformation = PasswordVisualTransformation(),
-        )
-
-        SectionHeading("Claude (Live mode)")
-
-        OutlinedTextField(
-            value = anthropicBaseUrl,
-            onValueChange = { anthropicBaseUrl = it },
-            label = { Text("Anthropic base URL") },
-            supportingText = { Text("The API's address; the app adds /v1/messages") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-        )
-
-        OutlinedTextField(
-            value = anthropicApiKey,
-            onValueChange = { anthropicApiKey = it },
-            label = { Text("Anthropic API key") },
-            supportingText = { Text("Used by Live mode's ask_claude tool") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            // The key buys Messages API requests on the user's account, so it must not sit readable on screen.
-            visualTransformation = PasswordVisualTransformation(),
-        )
-
-        OutlinedTextField(
-            value = claudeModel,
-            onValueChange = { claudeModel = it },
-            label = { Text("Claude model") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-        )
-
-        SectionHeading("Symphony")
-
-        OutlinedTextField(
-            value = symphonyBaseUrl,
-            onValueChange = { symphonyBaseUrl = it },
-            label = { Text("Symphony base URL") },
-            supportingText = { Text("The daemon's address; the app adds /api/v1") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-        )
-
-        OutlinedTextField(
-            value = symphonyApiToken,
-            onValueChange = { symphonyApiToken = it },
-            label = { Text("Symphony API token") },
-            modifier = Modifier.fillMaxWidth(),
-            singleLine = true,
-            // The token can act as the user on the daemon and must not sit readable on screen.
+            // The home command URL contains a secret key and must not sit readable on screen.
             visualTransformation = PasswordVisualTransformation(),
         )
 
@@ -310,7 +217,38 @@ fun SettingsScreen(onSave: () -> Unit) {
             visualTransformation = PasswordVisualTransformation(),
         )
 
+        SectionHeading("Calls")
+
+        OutlinedTextField(
+            value = callContactWhitelist,
+            onValueChange = { callContactWhitelist = it },
+            label = { Text("Contacts that are called without asking") },
+            supportingText = {
+                Text(
+                    "One display name per line, spelled as the contact is. call_contact calls " +
+                        "these at once and asks about every other contact first.",
+                )
+            },
+            modifier = Modifier.fillMaxWidth(),
+            minLines = 3,
+        )
+
         SectionHeading("Sounds")
+
+        Text(text = "Speech speed: ${"%.2f".format(speechSpeed)}x")
+        Slider(
+            value = speechSpeed,
+            onValueChange = { raw ->
+                // Snap to the nearest 0.05 increment so the displayed value matches
+                // what will actually be stored.
+                val steps = ((raw - MINIMUM_SPEECH_SPEED) / 0.05f).roundToInt()
+                speechSpeed = MINIMUM_SPEECH_SPEED + steps * 0.05f
+            },
+            valueRange = MINIMUM_SPEECH_SPEED..MAXIMUM_SPEECH_SPEED,
+            // 11 internal steps = 12 positions of 0.05 across the 0.7–1.3 range.
+            steps = 11,
+            modifier = Modifier.fillMaxWidth(),
+        )
 
         Row(
             verticalAlignment = Alignment.CenterVertically,
@@ -326,23 +264,14 @@ fun SettingsScreen(onSave: () -> Unit) {
 
         Button(
             onClick = {
-                settings.stavrobotBaseUrl = stavrobotBaseUrl
-                settings.apiToken = apiToken
-                settings.ttsSpeed = ttsSpeed
+                settings.speechSpeed = speechSpeed
                 settings.tonesEnabled = tonesEnabled
                 settings.sonioxApiKey = sonioxApiKey
                 settings.sonioxRegion = sonioxRegion
-                settings.sonioxVoice = sonioxVoice
-                settings.geminiApiKey = geminiApiKey
-                settings.geminiVoice = geminiVoice
-                settings.geminiModel = geminiModel
                 settings.homeCommandCatalogue = homeCommandCatalogue
                 settings.homeCommandUrl = homeCommandUrl
-                settings.anthropicBaseUrl = anthropicBaseUrl
-                settings.anthropicApiKey = anthropicApiKey
-                settings.claudeModel = claudeModel
-                settings.liveSystemInstruction = liveSystemInstruction
-                settings.liveSpeechSpeed = liveSpeechSpeed
+                settings.colloquyServerAddress = colloquyServerAddress
+                settings.colloquyToken = colloquyToken
                 settings.symphonyBaseUrl = symphonyBaseUrl
                 settings.symphonyApiToken = symphonyApiToken
                 settings.spotifyClientId = spotifyClientId

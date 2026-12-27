@@ -1,12 +1,15 @@
 package com.stavros.graham
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.os.SystemClock
 import android.util.Log
+import androidx.core.content.ContextCompat
 import com.k2fsa.sherpa.onnx.SileroVadModelConfig
 import com.k2fsa.sherpa.onnx.Vad
 import com.k2fsa.sherpa.onnx.VadModelConfig
@@ -21,8 +24,6 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.time.LocalDateTime
-import java.time.format.DateTimeFormatter
 
 private const val TAG = "SpeechRecognizer"
 private const val VAD_ASSET_DIR = "silero-vad"
@@ -58,7 +59,7 @@ private val REMOVED_MODEL_DIRECTORIES = listOf(
  */
 class SpeechRecognizer(
     private val context: Context,
-    private val onResult: (String, String?) -> Unit,
+    private val onResult: (String) -> Unit,
     private val onSpeechSegmentEnded: suspend () -> Unit,
     private val onBlankTranscript: suspend () -> Unit,
     private val onError: (String) -> Unit,
@@ -129,6 +130,12 @@ class SpeechRecognizer(
 
         val currentVad = vad ?: run {
             onError("SpeechRecognizer not initialized")
+            return false
+        }
+        if (ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            onError("Microphone permission is not granted")
             return false
         }
 
@@ -265,13 +272,13 @@ class SpeechRecognizer(
     // Drains the segments the VAD queued for one utterance. The stop tone and the transcription
     // run at the same time, because waiting for the tone before transcribing would add its whole
     // length to every turn. The results are still held back until the tone has ended: delivering
-    // one switches the conversation to Sending, and the screen then takes the headset out of
-    // Bluetooth call mode, which would cut the tone off.
+    // one ends the listening turn, and the screen may then take the headset out of Bluetooth call
+    // mode, which would cut the tone off.
     private suspend fun handleSpeechEnd(currentVad: Vad, stream: SonioxStream) {
         coroutineScope {
             val stopTone = async { withContext(Dispatchers.Main) { onSpeechSegmentEnded() } }
 
-            val audioFilePaths = drainUtterance(currentVad)
+            drainSegments(currentVad)
             val text = stream.finalizeUtterance()
             Log.d(TAG, "Transcription result: '$text'")
             stopTone.await()
@@ -282,36 +289,17 @@ class SpeechRecognizer(
             if (text.isBlank()) {
                 withContext(Dispatchers.Main) { onBlankTranscript() }
             } else {
-                // One utterance normally has one segment. If it has more, only the first one is
-                // attached, because the transcript is one message.
-                val audioFilePath = audioFilePaths.first()
-                withContext(Dispatchers.Main) { onResult(text, audioFilePath) }
+                withContext(Dispatchers.Main) { onResult(text) }
             }
         }
     }
 
-    // Empties the VAD and writes one WAV file for each segment, before Soniox is asked for the
-    // transcript. Logging here keeps the recording of what was said whatever the network does,
-    // so a failed transcription can still be listened to. Returns the paths of the files.
-    private suspend fun drainUtterance(currentVad: Vad): List<String> {
-        val audioFilePaths = mutableListOf<String>()
+    // Empties the VAD's queued segments before Soniox is asked for the transcript, so the next
+    // utterance starts from an empty queue.
+    private fun drainSegments(currentVad: Vad) {
         while (!currentVad.empty()) {
-            val segment = currentVad.front()
             currentVad.pop()
-            audioFilePaths += writeSttLog(segment.samples)
         }
-        return audioFilePaths
-    }
-
-    private suspend fun writeSttLog(samples: FloatArray): String = withContext(Dispatchers.IO) {
-        val shorts = ShortArray(samples.size) { index ->
-            (samples[index].coerceIn(-1.0f, 1.0f) * Short.MAX_VALUE).toInt().toShort()
-        }
-        val timestamp = LocalDateTime.now().format(DateTimeFormatter.ofPattern("yyyyMMdd_HHmmssSSS"))
-        val file = File(context.cacheDir, "audio_logs/stt/stt_$timestamp.wav")
-        WavWriter.write(file, shorts, SAMPLE_RATE)
-        Log.d(TAG, "STT audio written to ${file.absolutePath}")
-        file.absolutePath
     }
 
     fun stopListening() {

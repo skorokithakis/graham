@@ -6,11 +6,11 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class LiveHomeToolsTest {
-    private fun availableHomeTools(catalogueText: String, homeCommandUrl: String): LiveHomeTools {
-        val result = loadLiveHomeTools(catalogueText, homeCommandUrl)
-        assertTrue("expected available tools, got $result", result is LiveHomeToolsResult.Available)
-        return (result as LiveHomeToolsResult.Available).homeTools
+class HomeToolsTest {
+    private fun availableHomeTools(catalogueText: String, homeCommandUrl: String): HomeTools {
+        val result = loadHomeTools(catalogueText, homeCommandUrl)
+        assertTrue("expected available tools, got $result", result is HomeToolsResult.Available)
+        return (result as HomeToolsResult.Available).homeTools
     }
 
     private fun enumValues(property: JSONObject): List<String> {
@@ -140,7 +140,7 @@ class LiveHomeToolsTest {
 
     @Test
     fun catalogueWithOnlyLivingRoomBrightnessOffersNoToolsIncludingTheDoor() {
-        val result = loadLiveHomeTools(
+        val result = loadHomeTools(
             """
             {
               "commands": [
@@ -160,7 +160,7 @@ class LiveHomeToolsTest {
             "https://gweet.example/hook",
         )
         assertEquals(
-            LiveHomeToolsResult.Disabled("catalogue has no usable commands"),
+            HomeToolsResult.Disabled("catalogue has no usable commands"),
             result,
         )
     }
@@ -170,17 +170,17 @@ class LiveHomeToolsTest {
         val secretUrl = "https://gweet.example/hook?key=supersecret"
 
         assertEquals(
-            LiveHomeToolsResult.Disabled("home command URL is not set"),
-            loadLiveHomeTools(SAMPLE_CATALOGUE, "   "),
+            HomeToolsResult.Disabled("home command URL is not set"),
+            loadHomeTools(SAMPLE_CATALOGUE, "   "),
         )
         assertEquals(
-            LiveHomeToolsResult.Disabled("home command catalogue is not set"),
-            loadLiveHomeTools("  \n", secretUrl),
+            HomeToolsResult.Disabled("home command catalogue is not set"),
+            loadHomeTools("  \n", secretUrl),
         )
 
-        val malformed = loadLiveHomeTools("{not json", secretUrl)
-        assertTrue(malformed is LiveHomeToolsResult.Disabled)
-        val reason = (malformed as LiveHomeToolsResult.Disabled).reason
+        val malformed = loadHomeTools("{not json", secretUrl)
+        assertTrue(malformed is HomeToolsResult.Disabled)
+        val reason = (malformed as HomeToolsResult.Disabled).reason
         assertTrue(reason.isNotBlank())
         assertFalse(reason.contains(secretUrl))
         assertFalse(reason.contains("not json"))

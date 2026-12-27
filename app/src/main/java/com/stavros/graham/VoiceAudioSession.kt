@@ -27,8 +27,8 @@ private val HEADSET_OUTPUT_TYPES = setOf(
     AudioDeviceInfo.TYPE_USB_HEADSET,
 )
 
-// The wired outputs the Live speakerphone selection leaves alone: their headset already carries
-// the communication route, and choosing the speaker would take the answer off it.
+// The wired outputs the Colloquy speakerphone selection leaves alone: their headset already
+// carries the communication route, and choosing the speaker would take the answer off it.
 private val WIRED_OUTPUT_TYPES = setOf(
     AudioDeviceInfo.TYPE_WIRED_HEADSET,
     AudioDeviceInfo.TYPE_WIRED_HEADPHONES,
@@ -51,10 +51,9 @@ private val WIRED_OUTPUT_TYPES = setOf(
  * that react to those state changes, and the callbacks arrive there too.
  *
  * @param shouldEndOnHeadsetRemoval read on the main thread when the headset is removed, to say
- * whether anything is running that the removal should end. For chat mode and Live mode that is
+ * whether anything is running that the removal should end. For Colloquy and Symphony that is
  * anything but Idle.
- * @param onSpeechResult called on the main thread with the text of a transcribed speech segment
- * and the path of its recording.
+ * @param onSpeechResult called on the main thread with the text of a transcribed speech segment.
  * @param onSpeechSegmentEnded called on the main thread when the VAD closes a speech segment, at
  * the same moment transcription begins. [callModeActive] says whether the headset is in Bluetooth
  * call mode, which decides where the tone that marks the end of the turn is played.
@@ -66,11 +65,10 @@ private val WIRED_OUTPUT_TYPES = setOf(
  * @param onHeadsetDisconnected called on the main thread when the headset that carried the sound is
  * removed, after the call mode request has been withdrawn.
  * @param notificationText what the foreground service's notification says, so that each voice mode
- * can name itself. Chat mode takes the default.
+ * can name itself. Colloquy takes the default.
  * @param allowLocation true when the voice mode has a tool that reads the phone's position, which
- * chat mode and Live mode do. The foreground service then claims the location type, so the
- * position stays readable after the screen goes off; Symphony mode leaves it off and its start
- * never asks for it.
+ * Colloquy does. The foreground service then claims the location type, so the position stays
+ * readable after the screen goes off; Symphony mode leaves it off and its start never asks for it.
  * @param sonioxContext what the transcription model is told to expect of the audio, or null when
  * the voice mode has nothing to add. It is fixed for the session, because the recognizer lives as
  * long as it does.
@@ -78,7 +76,7 @@ private val WIRED_OUTPUT_TYPES = setOf(
 class VoiceAudioSession(
     private val context: Context,
     private val shouldEndOnHeadsetRemoval: () -> Boolean,
-    private val onSpeechResult: (text: String, audioFilePath: String?) -> Unit,
+    private val onSpeechResult: (text: String) -> Unit,
     private val onSpeechSegmentEnded: suspend (callModeActive: Boolean) -> Unit,
     private val onBlankTranscript: suspend (callModeActive: Boolean) -> Unit,
     private val onError: (message: String) -> Unit,
@@ -106,24 +104,17 @@ class VoiceAudioSession(
     private val keyguardManager = context.getSystemService(KeyguardManager::class.java)
     private val settings = Settings(context)
 
-    private val audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
-        .setAudioAttributes(
-            AudioAttributes.Builder()
-                .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
-                .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
-                .build(),
-        )
-        // The listener runs on the main looper, because no handler is given. A transient loss that
-        // allows ducking is a notification or a navigation prompt and must not end the session; the
-        // other two losses mean the audio is gone.
-        .setOnAudioFocusChangeListener { focusChange ->
-            when (focusChange) {
-                AudioManager.AUDIOFOCUS_LOSS,
-                AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
-                -> onAudioFocusLost()
-            }
+    private val audioFocusChangeListener = AudioManager.OnAudioFocusChangeListener { focusChange ->
+        when (focusChange) {
+            AudioManager.AUDIOFOCUS_LOSS,
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
+            -> onAudioFocusLost()
         }
-        .build()
+    }
+
+    // The Android 8 audio focus request is held as Any so that its class is only named in the
+    // guarded Android 8 methods below, because the class does not exist on Android 7.
+    private var audioFocusRequest: Any? = null
 
     private val scoManager = BluetoothScoManager(context)
 
@@ -148,8 +139,8 @@ class VoiceAudioSession(
     // it, so that only one start per session reaches the service.
     private var isServiceStarted = false
 
-    // True when enterLive() selected the built-in speaker as the communication device, so that
-    // releaseAudio() clears only a selection this session made.
+    // True when enterColloquy() selected the built-in speaker as the communication device, so
+    // that releaseAudio() clears only a selection this session made.
     private var isSpeakerphoneSelected = false
 
     // Registered by attach(), so that the lifetime is the screen's and a composition that is
@@ -162,7 +153,7 @@ class VoiceAudioSession(
                 device.isSink && device.type in HEADSET_OUTPUT_TYPES
             }
             if (!headsetRemoved) return
-            // The owner says whether anything is running that the removal should end. For chat mode
+            // The owner says whether anything is running that the removal should end. For Colloquy
             // that is anything but Idle; before the first turn and after the last there is nothing
             // to end and nothing to withdraw.
             if (!shouldEndOnHeadsetRemoval()) return
@@ -212,11 +203,18 @@ class VoiceAudioSession(
             .putExtra(ConversationService.EXTRA_NOTIFICATION_TEXT, notificationText)
             .putExtra(ConversationService.EXTRA_ALLOW_LOCATION, allowLocation)
         // The exception class exists only from Android 12, so it is only named in a call made there.
-        val started = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            startServiceOnAndroid12(intent)
-        } else {
-            context.startForegroundService(intent)
-            true
+        val started = when {
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> startServiceOnAndroid12(intent)
+            Build.VERSION.SDK_INT >= Build.VERSION_CODES.O -> {
+                context.startForegroundService(intent)
+                true
+            }
+            else -> {
+                // Android 7 has no startForegroundService(); startService() starts it in the
+                // foreground through ConversationService's own startForeground() call.
+                context.startService(intent)
+                true
+            }
         }
         return if (started) {
             isServiceStarted = true
@@ -229,8 +227,8 @@ class VoiceAudioSession(
     // The pre-check only approximates Android's while-in-use rule: the activity was even TOP when
     // the start was refused, but the display was asleep. A phone that is locked or asleep cannot
     // be talked to anyway, so its refusal keeps the service from ever starting. Once the service
-    // has started, Symphony and chat deliberately listen later with the screen off, so the check
-    // is bypassed then.
+    // has started, Symphony and Colloquy deliberately listen later with the screen off, so the
+    // check is bypassed then.
     private fun lockedOrAsleepRefusal(): String? =
         if (!isServiceStarted && (!powerManager.isInteractive || keyguardManager.isKeyguardLocked)) {
             LOCKED_PHONE_REFUSED_MESSAGE
@@ -252,7 +250,38 @@ class VoiceAudioSession(
      * another app holds it, for example during a phone call, and nothing was taken.
      */
     fun requestAudioFocus(): Boolean =
-        audioManager.requestAudioFocus(audioFocusRequest) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            requestAudioFocusOnAndroid8()
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.requestAudioFocus(
+                audioFocusChangeListener,
+                AudioManager.STREAM_VOICE_CALL,
+                AudioManager.AUDIOFOCUS_GAIN_TRANSIENT,
+            ) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+        }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun requestAudioFocusOnAndroid8(): Boolean {
+        val request = audioFocusRequest as? AudioFocusRequest
+            ?: buildAudioFocusRequest().also { audioFocusRequest = it }
+        return audioManager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun buildAudioFocusRequest(): AudioFocusRequest =
+        AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN_TRANSIENT)
+            .setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_VOICE_COMMUNICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                    .build(),
+            )
+            // The listener runs on the main looper, because no handler is given. A transient loss
+            // that allows ducking is a notification or a navigation prompt and must not end the
+            // session; the other two losses mean the audio is gone.
+            .setOnAudioFocusChangeListener(audioFocusChangeListener)
+            .build()
 
     /**
      * Starts listening, in the order a Bluetooth headset needs: audio focus, foreground service,
@@ -302,14 +331,17 @@ class VoiceAudioSession(
     }
 
     /**
-     * Starts a Live mode session: audio focus, foreground service and Bluetooth call mode, in the
-     * order the other modes need, without the speech recognizer, which Live mode does not use. The
-     * session keeps the focus and call mode for the whole conversation, including its tool calls.
+     * Starts a Colloquy session: audio focus and Bluetooth call mode, plus the microphone
+     * foreground service when [useMicrophone] is true, in the order the other modes need, without
+     * the Soniox speech recognizer, which Colloquy does not use. A typed-only session leaves out
+     * the foreground service and has no recorder; call mode still routes the reply like any other
+     * Colloquy session. The session keeps the focus and call mode for the whole conversation,
+     * including its tool calls.
      *
      * Returns false when the start did not happen. The failures are reported through [onError], as
      * in [enterListening].
      */
-    suspend fun enterLive(): Boolean {
+    suspend fun enterColloquy(useMicrophone: Boolean = true): Boolean {
         val startGeneration = generation
         val lockedRefusal = lockedOrAsleepRefusal()
         if (lockedRefusal != null) {
@@ -320,10 +352,12 @@ class VoiceAudioSession(
             onError("The audio is in use by another app")
             return false
         }
-        val refusal = startForegroundService()
-        if (refusal != null) {
-            onError(refusal)
-            return false
+        if (useMicrophone) {
+            val refusal = startForegroundService()
+            if (refusal != null) {
+                onError(refusal)
+                return false
+            }
         }
         // A teardown that landed during the focus or service request must not be followed by a
         // call mode request, which would then have nobody left to withdraw it.
@@ -333,11 +367,10 @@ class VoiceAudioSession(
             scoManager.stop(audioManager)
             return false
         }
-        // Live mode plays Gemini's answer as call audio so the echo canceller subtracts it from
-        // the open microphone, and call audio goes to the earpiece unless a communication device
-        // is chosen. With no Bluetooth call mode to carry the sound, and no wired headset to
-        // prefer, the answer belongs on the loudspeaker. Chat and Symphony replies are media and
-        // need no selection.
+        // Colloquy plays its reply as call audio so the echo canceller subtracts it from the open
+        // microphone, and call audio goes to the earpiece unless a communication device is chosen.
+        // With no Bluetooth call mode to carry the sound, and no wired headset to prefer, the
+        // answer belongs on the loudspeaker. Symphony replies are media and need no selection.
         if (!scoManager.isCallModeRequested) selectSpeakerphoneIfNoWiredHeadset()
         return true
     }
@@ -345,6 +378,13 @@ class VoiceAudioSession(
     /** The input device of the Bluetooth call mode the session selected, if any. */
     val preferredInputDevice: AudioDeviceInfo?
         get() = scoManager.preferredInputDevice
+
+    /**
+     * True while the headset is in Bluetooth call mode. Tones choose the communication path only
+     * while call mode is up, because media usage stays on the headset's media channel.
+     */
+    val isCallModeConfirmed: Boolean
+        get() = scoManager.isCallModeConfirmed
 
     /**
      * Stops the microphone and withdraws Bluetooth call mode, but keeps the audio focus: the reply
@@ -390,7 +430,7 @@ class VoiceAudioSession(
         generation++
         clearSpeakerphoneSelection()
         abandonAudioFocus()
-        // Only the session that started the service may stop it: chat, Live and Symphony share the
+        // Only the session that started the service may stop it: Colloquy and Symphony share the
         // one foreground service, and a session that never started it must not stop another mode's.
         if (isServiceStarted) {
             context.stopService(Intent(context, ConversationService::class.java))
@@ -438,6 +478,17 @@ class VoiceAudioSession(
     }
 
     private fun abandonAudioFocus() {
-        audioManager.abandonAudioFocusRequest(audioFocusRequest)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            abandonAudioFocusOnAndroid8()
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.abandonAudioFocus(audioFocusChangeListener)
+        }
+    }
+
+    @RequiresApi(Build.VERSION_CODES.O)
+    private fun abandonAudioFocusOnAndroid8() {
+        val request = audioFocusRequest as? AudioFocusRequest ?: return
+        audioManager.abandonAudioFocusRequest(request)
     }
 }

@@ -12,49 +12,40 @@ import org.json.JSONObject
 import java.io.IOException
 import java.util.concurrent.TimeUnit
 
-// Gweet is one-way and only waits for its own acceptance of the command, so a short timeout bounds
-// a dead hook without holding the tool call and its waiting tone for long.
+// The home hook is one-way and only waits for its own acceptance of the command, so a short
+// timeout bounds a dead hook without holding the tool call and its waiting tone for long.
 private const val HOME_COMMAND_TIMEOUT_SECONDS = 10L
 
-internal val LIVE_HOME_TOOL_NAMES = setOf(
-    "set_lights",
-    "set_light_brightness",
-    "set_light_color",
-    "set_device",
-    "set_automation",
-    "wake_computer",
-    "open_building_door",
-)
+/** The outcome of reading the two home settings when a Colloquy session starts. */
+internal sealed interface HomeToolsResult {
+    data class Available(val homeTools: HomeTools) : HomeToolsResult
 
-/** The outcome of reading the two home settings when a Live conversation starts. */
-internal sealed interface LiveHomeToolsResult {
-    data class Available(val homeTools: LiveHomeTools) : LiveHomeToolsResult
-
-    // The reason never contains the catalogue JSON or the secret Gweet URL, so it is safe to log.
-    data class Disabled(val reason: String) : LiveHomeToolsResult
+    // The reason never contains the catalogue JSON or the secret home command URL, so it is safe
+    // to log.
+    data class Disabled(val reason: String) : HomeToolsResult
 }
 
-internal fun loadLiveHomeTools(catalogueText: String, homeCommandUrl: String): LiveHomeToolsResult {
+internal fun loadHomeTools(catalogueText: String, homeCommandUrl: String): HomeToolsResult {
     val trimmedUrl = homeCommandUrl.trim()
     if (trimmedUrl.isEmpty()) {
-        return LiveHomeToolsResult.Disabled("home command URL is not set")
+        return HomeToolsResult.Disabled("home command URL is not set")
     }
     return when (val result = parseHomeCommandCatalogue(catalogueText)) {
         HomeCommandCatalogueParseResult.Blank ->
-            LiveHomeToolsResult.Disabled("home command catalogue is not set")
-        is HomeCommandCatalogueParseResult.Invalid -> LiveHomeToolsResult.Disabled(result.reason)
+            HomeToolsResult.Disabled("home command catalogue is not set")
+        is HomeCommandCatalogueParseResult.Invalid -> HomeToolsResult.Disabled(result.reason)
         is HomeCommandCatalogueParseResult.Parsed ->
-            LiveHomeToolsResult.Available(LiveHomeTools(result.catalogue, trimmedUrl))
+            HomeToolsResult.Available(HomeTools(result.catalogue, trimmedUrl))
     }
 }
 
-internal fun liveHomeFunctionDeclarations(catalogue: HomeCommandCatalogue): List<GeminiFunctionDeclaration> {
-    val declarations = mutableListOf<GeminiFunctionDeclaration>()
+internal fun homeToolDeclarations(catalogue: HomeCommandCatalogue): List<ColloquyTool> {
+    val declarations = mutableListOf<ColloquyTool>()
     val lightPowerRooms = catalogue.lightPowerRooms
     val lightPowerStates = catalogue.lightPowerStates
     if (lightPowerRooms.isNotEmpty() && lightPowerStates.isNotEmpty()) {
         declarations.add(
-            GeminiFunctionDeclaration(
+            ColloquyTool(
                 name = "set_lights",
                 description = "Turn the lights in a room on or off, all lights at once, or the " +
                     "living room ceiling. Use living room for the small lamp and living room " +
@@ -86,7 +77,7 @@ internal fun liveHomeFunctionDeclarations(catalogue: HomeCommandCatalogue): List
     val brightnessMaximum = catalogue.lightBrightnessMaximum
     if (brightnessRooms.isNotEmpty() && brightnessMinimum != null && brightnessMaximum != null) {
         declarations.add(
-            GeminiFunctionDeclaration(
+            ColloquyTool(
                 name = "set_light_brightness",
                 description = "Set the brightness of the lights in a room or the living room " +
                     "ceiling as a percentage.",
@@ -116,7 +107,7 @@ internal fun liveHomeFunctionDeclarations(catalogue: HomeCommandCatalogue): List
     val colorRooms = catalogue.lightColorRooms
     if (colorRooms.isNotEmpty()) {
         declarations.add(
-            GeminiFunctionDeclaration(
+            ColloquyTool(
                 name = "set_light_color",
                 description = "Set the colour of the lights in a room or the living room ceiling.",
                 parameters = JSONObject()
@@ -143,7 +134,7 @@ internal fun liveHomeFunctionDeclarations(catalogue: HomeCommandCatalogue): List
     val deviceActions = catalogue.deviceActions
     if (deviceActions.isNotEmpty()) {
         declarations.add(
-            GeminiFunctionDeclaration(
+            ColloquyTool(
                 name = "set_device",
                 description = "Run one available device action, such as turning the TV or " +
                     "christmas tree on or off, turning the printer on, or starting or docking " +
@@ -166,10 +157,10 @@ internal fun liveHomeFunctionDeclarations(catalogue: HomeCommandCatalogue): List
     val automationStates = catalogue.automationStates
     if (automationRooms.isNotEmpty() && automationStates.isNotEmpty()) {
         declarations.add(
-            GeminiFunctionDeclaration(
+            ColloquyTool(
                 name = "set_automation",
                 description = "Turn home automation on or off in a room. Room all covers every " +
-                    "room except the middle bathroom, which brain2 excludes on purpose.",
+                    "room except the middle bathroom, which the home catalogue excludes on purpose.",
                 parameters = JSONObject()
                     .put("type", "object")
                     .put(
@@ -208,25 +199,26 @@ private fun stringEnumProperty(description: String, values: List<String>): JSONO
         .put("enum", JSONArray().apply { values.forEach { value -> put(value) } })
         .put("description", description)
 
-private fun noArgumentDeclaration(name: String, description: String): GeminiFunctionDeclaration =
-    GeminiFunctionDeclaration(
+private fun noArgumentDeclaration(name: String, description: String): ColloquyTool =
+    ColloquyTool(
         name = name,
         description = description,
         parameters = JSONObject().put("type", "object").put("properties", JSONObject()),
     )
 
 /**
- * The Live home tools built from one parsed catalogue and the Gweet send URL.
+ * The home tools built from one parsed catalogue and the home command send URL.
  *
  * Declarations and command validation come from [HomeCommandCatalogue], so a form the catalogue
  * leaves out is neither offered nor accepted. A command is sent only after the catalogue unit has
- * built it; every refusal and send failure becomes a failed tool result so Live goes on.
+ * built it; every refusal and send failure becomes a failed tool result so the conversation goes
+ * on.
  */
-internal class LiveHomeTools(
+internal class HomeTools(
     private val catalogue: HomeCommandCatalogue,
     private val homeCommandUrl: String,
 ) {
-    val declarations: List<GeminiFunctionDeclaration> = liveHomeFunctionDeclarations(catalogue)
+    val declarations: List<ColloquyTool> = homeToolDeclarations(catalogue)
 
     suspend fun execute(toolName: String, arguments: JSONObject): String {
         val command = when (val result = catalogue.buildCommand(toolName, arguments)) {
@@ -262,7 +254,7 @@ internal class LiveHomeTools(
             throw exception
         } catch (exception: IOException) {
             // Transport exception messages can include the request path and query, which hold
-            // Gweet's secret key, so only a fixed message goes back to the model.
+            // the home command URL's secret key, so only a fixed message goes back to the model.
             return "failed: network error"
         } catch (exception: Exception) {
             return "failed: network error"

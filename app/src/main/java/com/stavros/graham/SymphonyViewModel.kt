@@ -50,10 +50,9 @@ private const val NOT_CONFIGURED_MESSAGE =
 // A listening turn here has one of two answers: a reply to the agent, or one of the commands. The
 // commands are phrases rather than single words, because a short spoken "stop" over a Bluetooth
 // headset in call mode came back as "Let's start." or as nothing at all. The model is told to
-// expect them because they are not part of what an answer to a ticket looks like. Chat mode has no
-// commands and would only have its transcripts skewed by the same bias. The commands also go in
-// the text rather than in terms, because they are made of ordinary words and Soniox advises
-// against those in terms.
+// expect them because they are not part of what an answer to a ticket looks like. The commands
+// also go in the text rather than in terms, because they are made of ordinary words and Soniox
+// advises against those in terms.
 private val SONIOX_CONTEXT = SonioxContext(
     general = listOf(
         "domain" to "voice answers to a coding assistant's questions about software tickets",
@@ -118,9 +117,9 @@ private data class PendingTurn(
  * The Symphony voice loop: find a ticket whose agent reply is unread, read it aloud, record an
  * answer, post it, and wait for the next.
  *
- * The loop keeps its own state rather than sharing [ConversationViewModel]: chat mode is one
- * request and one reply, while this is a queue with an open-ended wait. The audio is the shared
- * [VoiceAudioSession], which owns the order of the focus, call mode, recorder and tones.
+ * The loop keeps its own state because this is a queue with an open-ended wait, distinct from the
+ * Colloquy conversation. The audio is the shared [VoiceAudioSession], which owns the order of the
+ * focus, call mode, recorder and tones.
  *
  * Everything runs on the main thread except the HTTP calls and the clip player's network reads,
  * which their classes move off it.
@@ -210,7 +209,7 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
             shouldEndOnHeadsetRemoval = { _ui.value.state != SymphonyState.Idle },
             notificationText = WAITING_NOTIFICATION_TEXT,
             sonioxContext = SONIOX_CONTEXT,
-            onSpeechResult = { text, _ -> deliverTranscript(generation, text) },
+            onSpeechResult = { text -> deliverTranscript(generation, text) },
             onSpeechSegmentEnded = { callModeActive ->
                 if (tonesEnabled) TonePlayer.playStopTone(callModeActive)
             },
@@ -264,7 +263,7 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
         val wasEnding = endJob?.isActive == true
         Log.d(TAG, "Stopping voice mode")
         // An ending in progress is cut short here, with the run it belongs to: its release must not
-        // reach the foreground service after a later run, or chat mode, has started it again.
+        // reach the foreground service after a later run, or Colloquy, has started it again.
         endJob?.cancel()
         endJob = null
         loopJob?.cancel()
@@ -398,8 +397,8 @@ class SymphonyViewModel(application: Application) : AndroidViewModel(application
      * Ends the run [generation] with [message] and the error tone.
      *
      * The state is left as it is until the tone has finished, which is what keeps a Bluetooth
-     * headset in call mode for it; the recorder and the clip stop first, through the same step chat
-     * mode uses.
+     * headset in call mode for it; the recorder and the clip stop first, through the same session
+     * step Colloquy uses.
      */
     private fun endWithError(generation: Int, message: String) {
         if (generation != runGeneration) return

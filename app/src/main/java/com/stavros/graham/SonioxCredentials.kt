@@ -9,7 +9,7 @@ private val SONIOX_REGION_PATTERN = Regex("^[a-z0-9-]{1,63}$")
 private const val PRINTABLE_ASCII_FIRST = 0x21
 private const val PRINTABLE_ASCII_LAST = 0x7E
 
-// The Soniox key and the region it belongs to, which every connection to Soniox is opened with.
+// The Soniox key and the region it belongs to, used by Symphony voice transcription.
 class SonioxCredentials(val apiKey: String, val region: String)
 
 /**
@@ -44,7 +44,7 @@ fun Settings.readSonioxCredentials(onInvalid: (String) -> Unit): SonioxCredentia
  * has no region in its name; every other region gets its own subdomain.
  *
  * @param region the region as [readSonioxCredentials] returns it: trimmed and lowercase.
- * @param service the prefix of the service's hosts, such as `stt-rt` or `tts-rt`.
+ * @param service the prefix of the service's hosts, such as `stt-rt`.
  */
 fun sonioxHost(region: String, service: String): String {
     return if (region.isEmpty() || region == "us") {

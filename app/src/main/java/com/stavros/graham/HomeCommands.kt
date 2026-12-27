@@ -21,9 +21,9 @@ private const val FORM_COMPUTER_WAKE = "computer wake"
 private const val FORM_GLOBAL_AUTOMATION = "automation on|off"
 private const val FORM_ROOM_AUTOMATION = "<room> automation on|off"
 
-// Printer `off` is omitted because brain2 needs two off commands within 15 seconds, so a single
-// spoken off would only arm the shutdown without turning the printer off. `goodnight` is omitted
-// because Graham must not send it.
+// Printer `off` is omitted because the home automation system needs two off commands within 15
+// seconds, so a single spoken off would only arm the shutdown without turning the printer off.
+// `goodnight` is omitted because Graham must not send it.
 private val RECOGNISED_FORM_ACTIONS: Map<String, List<String>> = mapOf(
     FORM_ROOM_LIGHT_POWER to listOf("on", "off"),
     FORM_ROOM_LIGHT_BRIGHTNESS to listOf("brightness"),
@@ -64,14 +64,14 @@ sealed interface HomeCommandCatalogueParseResult {
     data class Invalid(val reason: String) : HomeCommandCatalogueParseResult
 }
 
-/** The outcome of turning a Live home tool call into a brain2 command string. */
+/** The outcome of turning a home tool call into a home automation command string. */
 sealed interface HomeCommandResult {
     data class Accepted(val command: String) : HomeCommandResult
 
     data class Refused(val reason: String) : HomeCommandResult
 }
 
-/** One recognised brain2 command form after the catalogue has been validated and normalised. */
+/** One recognised command form after the catalogue has been validated and normalised. */
 data class HomeCatalogueForm(
     val command: String,
     val targets: List<String>,
@@ -83,9 +83,9 @@ data class HomeCatalogueForm(
 )
 
 /**
- * The validated home command catalogue, built from the brain2 `/api/commands` JSON.
+ * The validated home command catalogue, built from the home automation `/api/commands` JSON.
  *
- * The accessors give the Live tool declarations the selectable values of each form, and
+ * The accessors give the home tool declarations the selectable values of each form, and
  * [buildCommand] validates one tool call against the forms before it is sent.
  */
 class HomeCommandCatalogue internal constructor(
@@ -119,9 +119,9 @@ class HomeCommandCatalogue internal constructor(
     val lightBrightnessRooms: List<String>
         get() = uniqueValues(
             listOf(
-                // brain2 has no spaced "living room light" brightness command, even if a catalogue
-                // lists the living room, so the living room ceiling is the dimmable living room
-                // control.
+                // The home automation system has no spaced "living room light" brightness
+                // command, even if a catalogue lists the living room, so the living room ceiling
+                // is the dimmable living room control.
                 commandForm(FORM_ROOM_LIGHT_BRIGHTNESS)?.rooms.orEmpty().filter { room -> room != "living room" },
                 if (commandForm(FORM_LIVING_ROOM_CEILING_BRIGHTNESS) != null) {
                     listOf("living room ceiling")
@@ -140,8 +140,8 @@ class HomeCommandCatalogue internal constructor(
     val lightColorRooms: List<String>
         get() = uniqueValues(
             listOf(
-                // brain2 has no spaced "living room light" colour command, for the same reason as
-                // brightness.
+                // The home automation system has no spaced "living room light" colour command,
+                // for the same reason as brightness.
                 commandForm(FORM_ROOM_LIGHT_COLOR)?.rooms.orEmpty().filter { room -> room != "living room" },
                 if (commandForm(FORM_LIVING_ROOM_CEILING_COLOR) != null) {
                     listOf("living room ceiling")
@@ -240,8 +240,8 @@ class HomeCommandCatalogue internal constructor(
         if (!isHexColor(color)) {
             return HomeCommandResult.Refused("invalid color \"$color\" (must be six hex digits)")
         }
-        // brain2 matches command strings in lower case, so a model that sends upper-case hex
-        // digits would otherwise produce a command the house ignores.
+        // The home automation system matches command strings in lower case, so a model that sends
+        // upper-case hex digits would otherwise produce a command the house ignores.
         val normalisedColor = color.lowercase()
         if (room == "living room ceiling") {
             val error = validateColor(FORM_LIVING_ROOM_CEILING_COLOR, "")
@@ -340,7 +340,7 @@ class HomeCommandCatalogue internal constructor(
 }
 
 /**
- * Parses the brain2 `/api/commands` JSON pasted into Settings.
+ * Parses the home automation `/api/commands` JSON pasted into Settings.
  *
  * Unknown forms are ignored, and a blank body is reported as [HomeCommandCatalogueParseResult.Blank].
  * A malformed or inconsistent catalogue yields [HomeCommandCatalogueParseResult.Invalid] with a
@@ -496,9 +496,9 @@ private fun normaliseCatalogueCommand(raw: RawCatalogueCommand): HomeCatalogueFo
     }
     val actions = expectedActions.filter { action -> action in allowedActions }
     val values = normaliseCatalogueValues(raw.command, rawValues, targets, actions)
-    // brain2 has no spaced "living room light" brightness or colour command, so a catalogue that
-    // lists the living room in those forms must not make them usable; the ceiling is the dimmable
-    // and colour living room control.
+    // The home automation system has no spaced "living room light" brightness or colour command,
+    // so a catalogue that lists the living room in those forms must not make them usable; the
+    // ceiling is the dimmable and colour living room control.
     val isSpacedLivingRoomForm = raw.command == FORM_ROOM_LIGHT_BRIGHTNESS || raw.command == FORM_ROOM_LIGHT_COLOR
     val filteredTargets = if (isSpacedLivingRoomForm) {
         targets.filter { target -> target != "living room" }
@@ -639,7 +639,7 @@ private fun integerArgument(arguments: JSONObject, name: String): Int? = when (v
     else -> null
 }
 
-// Gemini can send an integer JSON argument with a zero fraction, such as 50.0, so whole numbers
+// A model can send an integer JSON argument with a zero fraction, such as 50.0, so whole numbers
 // with a zero fractional part are accepted while a real fraction or a string is still refused.
 private fun integralDouble(value: Double): Int? {
     if (!value.isFinite() || value < INT_MINIMUM_DOUBLE || value > INT_MAXIMUM_DOUBLE) return null

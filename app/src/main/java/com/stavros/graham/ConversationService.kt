@@ -11,14 +11,14 @@ import android.content.pm.ServiceInfo
 import android.os.Build
 import android.os.IBinder
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 
 private const val TAG = "ConversationService"
 private const val CHANNEL_ID = "conversation_channel"
 private const val NOTIFICATION_ID = 1
 
-// What the notification says when the caller names no text of its own: chat mode's wording, which
-// predates the second voice mode.
+// What the notification says when the caller names no text of its own: Colloquy's wording.
 const val DEFAULT_NOTIFICATION_TEXT = "Conversation active"
 
 // Foreground service that keeps the app alive and retains microphone access
@@ -30,14 +30,16 @@ class ConversationService : Service() {
         // does not claim a conversation is running.
         const val EXTRA_NOTIFICATION_TEXT = "notificationText"
 
-        // Only chat mode has tools that read the position, so only its sessions ask the service
+        // Only Colloquy has tools that read the position, so only its sessions ask the service
         // for the location foreground type.
         const val EXTRA_ALLOW_LOCATION = "allowLocation"
     }
 
     override fun onCreate() {
         super.onCreate()
-        createNotificationChannel()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            createNotificationChannel()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -52,14 +54,39 @@ class ConversationService : Service() {
             this, 0, tapIntent, PendingIntent.FLAG_IMMUTABLE,
         )
 
-        val notification = Notification.Builder(this, CHANNEL_ID)
+        val notification = buildNotification(notificationText, pendingIntent)
+
+        // The foreground type parameter exists from Android 10 on; before that the service calls
+        // the two-argument startForeground, which needs no type.
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            startWithForegroundType(notification, intent)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
+        }
+        return START_NOT_STICKY
+    }
+
+    private fun buildNotification(
+        notificationText: String,
+        pendingIntent: PendingIntent,
+    ): Notification {
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+        }
+        return builder
             .setContentTitle("Graham")
             .setContentText(notificationText)
             .setSmallIcon(android.R.drawable.ic_btn_speak_now)
             .setContentIntent(pendingIntent)
             .setOngoing(true)
             .build()
+    }
 
+    @RequiresApi(Build.VERSION_CODES.Q)
+    private fun startWithForegroundType(notification: Notification, intent: Intent?) {
         // Android 14 throws when a service starts with a foreground type whose permission was not
         // granted, so the location type is only claimed when the app may actually read a position.
         val hasLocationPermission =
@@ -68,8 +95,27 @@ class ConversationService : Service() {
                 ContextCompat.checkSelfPermission(this, android.Manifest.permission.ACCESS_COARSE_LOCATION) ==
                 PackageManager.PERMISSION_GRANTED
         val allowLocation = intent?.getBooleanExtra(EXTRA_ALLOW_LOCATION, false) ?: false
-        val serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or
-            if (allowLocation && hasLocationPermission) ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION else 0
+        val locationType = if (allowLocation && hasLocationPermission) {
+            ServiceInfo.FOREGROUND_SERVICE_TYPE_LOCATION
+        } else {
+            // 0 is FOREGROUND_SERVICE_TYPE_NONE, the valid no-type value on Android 10; the named
+            // constant is deprecated from Android 14.
+            0
+        }
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) {
+            // Android 10 has no microphone foreground type, so only the location type is valid.
+            startForeground(NOTIFICATION_ID, notification, locationType)
+            return
+        }
+        startWithMicrophoneForegroundType(notification, locationType)
+    }
+
+    @RequiresApi(Build.VERSION_CODES.R)
+    private fun startWithMicrophoneForegroundType(
+        notification: Notification,
+        locationType: Int,
+    ) {
+        val serviceType = ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE or locationType
         try {
             startForeground(NOTIFICATION_ID, notification, serviceType)
         } catch (exception: SecurityException) {
@@ -79,7 +125,7 @@ class ConversationService : Service() {
             // starts with the microphone alone and the tool reports its own error.
             if (serviceType == ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE) {
                 startAsShortService(notification, exception)
-                return START_NOT_STICKY
+                return
             }
             Log.w(TAG, "Location foreground type refused; starting with the microphone only")
             try {
@@ -92,7 +138,6 @@ class ConversationService : Service() {
                 startAsShortService(notification, microphoneException)
             }
         }
-        return START_NOT_STICKY
     }
 
     // Android 14 can also refuse the microphone only start, for example when the screen was locked
@@ -118,6 +163,7 @@ class ConversationService : Service() {
         super.onDestroy()
     }
 
+    @RequiresApi(Build.VERSION_CODES.O)
     private fun createNotificationChannel() {
         val channel = NotificationChannel(
             CHANNEL_ID,

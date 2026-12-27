@@ -237,9 +237,9 @@ object TonePlayer {
         play(samples, "Error tone", callModeActive)
     }
 
-    // The soft pulse that says the app is waiting for the chat server. It starts with the request
-    // and runs until the caller cancels it, so its end is unmistakable. It always plays as media,
-    // though it starts a moment before the screen withdraws Bluetooth call mode.
+    // The soft pulse that says the app is waiting for a reply or a ticket request. It starts with
+    // the request and runs until the caller cancels it, so its end is unmistakable. It always
+    // plays as media, though it starts a moment before the mode withdraws Bluetooth call mode.
     suspend fun playWaitingTone() {
         withContext(Dispatchers.IO) {
             val samples = generateWaitingTone()

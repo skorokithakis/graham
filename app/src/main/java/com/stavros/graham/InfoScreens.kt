@@ -50,7 +50,7 @@ fun AboutScreen() {
         )
 
         Text(
-            text = "Graham — voice assistant. Speech is transcribed and replies are spoken by Soniox.",
+            text = "Graham — voice interface for Colloquy and Symphony.",
             style = MaterialTheme.typography.bodyLarge,
         )
 
@@ -74,8 +74,8 @@ fun AboutScreen() {
         )
         listOf(
             "UI: Jetpack Compose + Material 3",
-            "STT: Soniox stt-rt-v6 over a WebSocket + on-device Silero VAD",
-            "TTS: Soniox tts-rt-v2 over a WebSocket",
+            "Conversation: Colloquy WebSocket session + on-device Silero VAD",
+            "Symphony voice STT: Soniox stt-rt-v6 over a WebSocket + on-device Silero VAD",
             "HTTP: OkHttp 4",
         ).forEach { line ->
             Text(

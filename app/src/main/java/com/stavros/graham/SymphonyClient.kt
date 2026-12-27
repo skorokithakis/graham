@@ -7,11 +7,13 @@ import okhttp3.Call
 import okhttp3.Callback
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
 import okhttp3.Response
+import okio.BufferedSink
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
@@ -23,7 +25,7 @@ private val JSON_MEDIA_TYPE = "application/json".toMediaType()
 // The daemon answers from its own state and, for a speech call, waits for Soniox's status only, so
 // every call is quick. The timeout is still generous, because the base URL is hand-entered and may
 // sit behind a tunnel, but short enough that a poll of a dead daemon does not hold the voice loop
-// for the chat client's two minutes.
+// for long.
 private const val REQUEST_TIMEOUT_SECONDS = 30L
 
 // The namespace every call of the agent API lives under, which the base URL in Settings does not
@@ -69,7 +71,7 @@ data class SymphonyProject(val name: String, val repoUrl: String)
 // A turn ends with `final` (with or without a model suffix), a `context: ... tokens` label,
 // `cleanup`, `qa`, `restart` or `error`. Every other kind is a notice that can follow a reply, such
 // as `workspace`, `attachments` or `ignored`, and says nothing about the queue. Shared by Symphony
-// voice mode and Live mode's ticket tools so the two cannot disagree on what ends a turn.
+// voice mode and the Symphony ticket tools so the two cannot disagree on what ends a turn.
 internal fun symphonyCommentEndsTurn(kind: String?): Boolean = when {
     kind == null -> false
     kind.startsWith("final") -> true
@@ -90,9 +92,11 @@ internal fun symphonyCommentEndsTurn(kind: String?): Boolean = when {
  */
 class SymphonyClient(baseUrl: String, apiToken: String) {
     // Redirects are not followed, so the bearer token cannot be carried to another host by a 3xx
-    // from the daemon, which answers every API path itself.
+    // from the daemon, which answers every API path itself. Connection retries are off and every
+    // POST body is one-shot, so a failed or 503 request is never repeated automatically.
     private val httpClient = OkHttpClient.Builder()
         .followRedirects(false)
+        .retryOnConnectionFailure(false)
         .callTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .connectTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .readTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
@@ -117,7 +121,7 @@ class SymphonyClient(baseUrl: String, apiToken: String) {
      * The defaults are what Symphony voice mode uses: every ticket the agent is waiting on, with
      * the list carrying the flag itself, so one request serves both the Waiting screen and Find,
      * which filters the unread tickets out of the same list rather than asking the server again.
-     * Live mode's ticket tool passes its own state and query filters, including null state for
+     * The Symphony ticket tool passes its own state and query filters, including null state for
      * every state.
      */
     suspend fun listTickets(
@@ -272,13 +276,14 @@ class SymphonyClient(baseUrl: String, apiToken: String) {
         return execute(request)
     }
 
-    // The daemon refuses a chunked body, so every body is a plain byte-array request body, which
-    // OkHttp frames with a Content-Length.
+    // The daemon refuses a chunked body, so every body carries an explicit Content-Length. The
+    // body is one-shot because OkHttp would otherwise replay the POST after a 503 with
+    // Retry-After: 0, and a ticket action or new ticket must never be sent twice.
     private suspend fun post(url: HttpUrl, json: String): String {
         val request = Request.Builder()
             .url(url)
             .header("Authorization", authorization)
-            .post(json.toRequestBody(JSON_MEDIA_TYPE))
+            .post(oneShotJsonBody(json))
             .build()
         return execute(request)
     }
@@ -334,6 +339,21 @@ class SymphonyClient(baseUrl: String, apiToken: String) {
     }
 }
 
+private fun oneShotJsonBody(json: String): RequestBody {
+    val bytes = json.toByteArray(Charsets.UTF_8)
+    return object : RequestBody() {
+        override fun contentType(): MediaType = JSON_MEDIA_TYPE
+
+        override fun contentLength(): Long = bytes.size.toLong()
+
+        override fun writeTo(sink: BufferedSink) {
+            sink.write(bytes)
+        }
+
+        override fun isOneShot(): Boolean = true
+    }
+}
+
 // OkHttp's synchronous execute() cannot be interrupted by coroutine cancellation, so every call is
 // enqueued and cancelled with its coroutine. The body is consumed inside that cancellable section
 // rather than after it: a request can wait a long time for the daemon to answer, so a cancellation
@@ -369,7 +389,7 @@ internal class SymphonyApiException(message: String, val hint: String) : IOExcep
 
 // Every failure of the API is {"error": ..., "hint": ...}. The error string is the one written for
 // a person to read, unlike the hint, which is for an agent and names API paths, so only the error
-// becomes the exception's message. Live mode's tool results append the hint separately.
+// becomes the exception's message. The Symphony ticket tool results append the hint separately.
 internal fun symphonyErrorMessage(code: Int, body: String): String {
     val error = try {
         JSONObject(body).optString("error")

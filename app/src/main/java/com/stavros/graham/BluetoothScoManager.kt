@@ -11,6 +11,7 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.SystemClock
 import android.util.Log
+import androidx.annotation.RequiresApi
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
@@ -56,10 +57,10 @@ class BluetoothScoManager(private val context: Context) {
     private var scoAudioState: Int? = null
 
     // The input-side AudioDeviceInfo matching the communication device found by the last
-    // findBluetoothDevice() call, for use as AudioRecord.setPreferredDevice(). Exposed so
-    // ConversationScreen can assign it to SpeechRecognizer.preferredInputDevice before
-    // startListening(). Cleared when no Bluetooth communication device is found, so a headset
-    // that disconnected mid-conversation cannot leave the recorder on a stale device.
+    // findBluetoothDevice() call, for use as AudioRecord.setPreferredDevice(). Callers assign it
+    // to the recorder before starting capture. Cleared when no Bluetooth communication device is
+    // found, so a headset that disconnected mid-conversation cannot leave the recorder on a stale
+    // device.
     var preferredInputDevice: AudioDeviceInfo? = null
         private set
 
@@ -131,8 +132,9 @@ class BluetoothScoManager(private val context: Context) {
         } else {
             // Without a connected SCO headset there is nothing to switch to, and waiting for a
             // connection that never comes would delay every turn by the whole timeout.
-            val hasScoHeadset = audioManager.getDevices(AudioManager.GET_DEVICES_ALL)
-                .any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
+            val hasScoHeadset = audioManager.getDevices(
+                AudioManager.GET_DEVICES_INPUTS or AudioManager.GET_DEVICES_OUTPUTS,
+            ).any { it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO }
             if (!hasScoHeadset) {
                 Log.d(TAG, "No Bluetooth SCO device connected; using default mic")
                 preferredInputDevice = null
@@ -208,6 +210,7 @@ class BluetoothScoManager(private val context: Context) {
     // matching input device for AudioRecord.setPreferredDevice(). The lookup runs on every
     // start(), because a headset that went away between turns must not leave its input device
     // behind for the recorder.
+    @RequiresApi(Build.VERSION_CODES.S)
     private fun findBluetoothDevice(audioManager: AudioManager): AudioDeviceInfo? {
         val inputDevices = audioManager.getDevices(AudioManager.GET_DEVICES_INPUTS)
         Log.d(TAG, "Input devices (${inputDevices.size} total):")

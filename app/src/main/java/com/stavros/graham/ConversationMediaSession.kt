@@ -41,7 +41,7 @@ private val PLAYING_PLAYBACK_STATE = PlaybackState.Builder()
  * session is never kept around to be told about it.
  * @param onStopConversation same as the Stop button; a Previous button is mapped here because the
  * user's car has no Play/Pause button.
- * @param onInterruptSpeaking same as the pause button of the reply being spoken.
+ * @param onInterruptSpeaking same as silencing the reply being spoken or cancelling a held answer.
  */
 class ConversationMediaSession(
     context: Context,
@@ -85,8 +85,8 @@ class ConversationMediaSession(
         override fun onStop() = onStopConversation()
 
         override fun onSkipToNext() {
-            // Next is the pause button of the reply being spoken, so outside Speaking there is no
-            // reply to interrupt. A voice mode that reads clips says which state that is.
+            // Next silences the reply being spoken, so outside a reply there is nothing to
+            // interrupt. Each mode says whether there is one now.
             if (canInterrupt()) onInterruptSpeaking()
         }
     }

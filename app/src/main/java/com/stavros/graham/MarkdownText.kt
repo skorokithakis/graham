@@ -15,17 +15,17 @@ import com.mikepenz.markdown.m3.markdownTypography
 import com.mikepenz.markdown.model.markdownPadding
 
 /**
- * Renders Markdown in the one style that chat bubbles and the Symphony reply share, over whatever
- * background the caller puts it on.
+ * Renders Markdown in the one style that conversation bubbles and the Symphony reply share, over
+ * whatever background the caller puts it on.
  *
- * [textColor] is the colour of that background's content, because the two callers differ: a chat
- * bubble sits on `secondaryContainer` while the Symphony screen uses the screen's own `surface`.
- * Code and inline code keep that colour and are tinted with it instead, because a theme colour such
- * as `surfaceVariant` has no contrast against `secondaryContainer`; a translucent layer of the
- * caller's own colour works on any background.
+ * [textColor] is the colour of that background's content, because the two callers differ: a
+ * conversation bubble sits on `secondaryContainer` while the Symphony screen uses the screen's own
+ * `surface`. Code and inline code keep that colour and are tinted with it instead, because a theme
+ * colour such as `surfaceVariant` has no contrast against `secondaryContainer`; a translucent
+ * layer of the caller's own colour works on any background.
  *
- * The default modifier fills the parent, as the renderer's own does: the chat bubble relies on it
- * to keep its width, and a caller in a scrolling area passes its own instead.
+ * The default modifier fills the parent, as the renderer's own does: the conversation bubble relies
+ * on it to keep its width, and a caller in a scrolling area passes its own instead.
  */
 @Composable
 fun MarkdownText(

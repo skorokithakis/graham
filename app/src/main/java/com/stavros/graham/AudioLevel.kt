@@ -3,8 +3,8 @@ package com.stavros.graham
 /**
  * The loudness of a chunk of microphone samples, mapped the way [WaveformIndicator] draws it: a
  * decibel value shifted so that quiet speech is a few units on the 0-10 scale and loud speech fills
- * it. Both chat mode's recognizer and Live mode's recorder report it, so the waveform looks the same
- * in both modes.
+ * it. Both the Symphony recognizer and the Colloquy recorder report it, so the waveform looks the
+ * same in both modes.
  *
  * [count] is the number of samples to read from the start of [samples], because a recorder read can
  * return fewer than the buffer holds.

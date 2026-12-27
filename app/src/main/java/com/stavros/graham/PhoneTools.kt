@@ -19,22 +19,25 @@ import android.view.KeyEvent
 import androidx.core.content.ContextCompat
 import androidx.core.location.LocationManagerCompat
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.RequestBody
+import okio.BufferedSink
 import org.json.JSONArray
 import org.json.JSONException
 import org.json.JSONObject
 import java.io.IOException
 import java.text.Normalizer
-import java.time.ZonedDateTime
-import java.time.temporal.ChronoUnit
+import java.util.Calendar
 import java.util.Locale
 import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
@@ -90,8 +93,8 @@ private const val MEDIA_KEY_TIMEOUT_MILLISECONDS = 2_000L
 private const val GOOGLE_MAPS_PACKAGE = "com.google.android.apps.maps"
 private const val SPOTIFY_PACKAGE = "com.spotify.music"
 
-// A song lookup is the user's wait after the conversation has ended, so its two requests are
-// bounded at ten seconds each rather than at the two minutes the chat client allows.
+// A song lookup runs after the conversation has ended, so its two requests are bounded at ten
+// seconds each rather than at the longer timeout of a streaming request.
 private const val SPOTIFY_TIMEOUT_SECONDS = 10L
 private const val SPOTIFY_TOKEN_URL = "https://accounts.spotify.com/api/token"
 private const val SPOTIFY_SEARCH_URL = "https://api.spotify.com/v1/search"
@@ -105,114 +108,84 @@ private val SPOTIFY_FORM_MEDIA_TYPE = "application/x-www-form-urlencoded".toMedi
 private val spotifyHttpClient = OkHttpClient.Builder()
     .callTimeout(SPOTIFY_TIMEOUT_SECONDS, TimeUnit.SECONDS)
     // Spotify answers both of these requests directly, and following a redirect would only carry
-    // the request, token included, to a host the credentials were never issued for.
+    // the request, token included, to a host the credentials were never issued for. Connection
+    // retries are off and the token request is one-shot, so a failed request is never repeated.
     .followRedirects(false)
+    .retryOnConnectionFailure(false)
     .build()
 
 /**
- * The answer of a [ChatTool.check].
- *
- * @param rejection a message that goes back to the bot as the tool's result, in place of the call
- * being made; the call then does not end the turn. Null lets the call go ahead.
- * @param action what the ending runs instead of the tool, for a check that has already resolved what
- * the action needs: resolving it again would be a second query, and the ending runs on the main
- * thread once the reply has been spoken. Null leaves the tool's own run to act.
+ * A call the conversation's reply asked for that the user has not allowed before: the contact's
+ * display name, the label of the number's type and the number itself. The number is here because
+ * it has to be shown and dialled; the model only ever sent the name.
  */
-class ToolCheck(
-    val rejection: String? = null,
-    val action: (suspend () -> String)? = null,
-)
+data class PendingCall(val name: String, val label: String, val number: String)
 
-/**
- * One function the bot can call during a chat turn.
- *
- * @param endsConversation true for a tool that ends the voice conversation. [ChatClient] does not
- * run such a tool: the reply has to be spoken first and the conversation has to end before the
- * action can take the microphone, Bluetooth call mode and the audio focus from it. The caller runs
- * it once the reply has been heard, and the string it returns is never sent anywhere, because the
- * server turn it would answer has no listener left.
- * @param check a step of an ending tool that runs while the conversation is still going. A refusal
- * it returns is sent back to the bot as the tool's result, and the tool then does not end the turn,
- * so a tool whose action cannot be performed can say why and let the bot answer that instead of
- * ending a conversation it has no call to make. A check can also carry the action the ending runs,
- * when it has resolved what that action needs. It runs before the response's text is shown, because
- * a call the check refuses leaves the turn going and its text an intermediate bubble.
- * @param run the tool's action. For a non-ending tool its string is the result sent back to the bot;
- * for an ending tool nothing is sent. A checked ending that returns its action from the check does
- * not run this.
- */
-class ChatTool(
-    val name: String,
-    val description: String,
-    val parameters: JSONObject,
-    val endsConversation: Boolean = false,
-    val check: ((arguments: JSONObject) -> ToolCheck)? = null,
-    val run: suspend (arguments: JSONObject) -> String,
-)
-
-object ChatTools {
+internal object PhoneTools {
     /**
-     * The tools available for a chat conversation, built with what they need to touch: the
+     * The phone tools available to a Colloquy session, built with what they need to touch: the
      * settings they change and the actions of the view model's state machine. Each tool is made by
      * its own function below, so adding one is a new function and a line in this list.
      */
     fun forConversation(
         context: Context,
         settings: Settings,
-        endConversation: () -> Unit,
         onEndingFailure: (String) -> Unit,
         onPendingCall: (PendingCall) -> Unit,
         onSymphonyRequested: () -> Unit,
-    ): List<ChatTool> = listOf(
-        hangUpTool(endConversation),
+    ): List<ColloquyToolDefinition> = listOf(
+        hangUpTool(),
         setSpeechSpeedTool(settings),
         setTonesTool(settings),
         getLocationTool(context),
         setTimerTool(context),
         setAlarmTool(context),
-        callNumberTool(context, endConversation, onEndingFailure),
-        callContactTool(context, settings, endConversation, onEndingFailure, onPendingCall),
-        navigateToTool(context, endConversation, onEndingFailure),
-        resumeMusicTool(context, endConversation, onEndingFailure),
-        playSongTool(context, settings, endConversation, onEndingFailure),
-        startSymphonyTool(settings, endConversation, onSymphonyRequested),
+        callNumberTool(context, onEndingFailure),
+        callContactTool(context, settings, onEndingFailure, onPendingCall),
+        navigateToTool(context, onEndingFailure),
+        resumeMusicTool(context, onEndingFailure),
+        playSongTool(context, settings, onEndingFailure),
+        startSymphonyTool(settings, onSymphonyRequested),
     )
 
-    private fun hangUpTool(endConversation: () -> Unit) = ChatTool(
-        name = "hang_up",
-        description = VOICE_CONTEXT + "End the conversation. Use it when the user says goodbye " +
-            "or asks to stop. Your reply is heard before the conversation ends, so put your " +
-            "goodbye in it.",
-        parameters = noParameters(),
+    private fun hangUpTool() = ColloquyToolDefinition(
+        declaration = ColloquyTool(
+            name = "hang_up",
+            description = VOICE_CONTEXT + "End the conversation. Use it when the user says goodbye " +
+                "or asks to stop. Your reply is heard before the conversation ends, so put your " +
+                "goodbye in it.",
+            parameters = noParameters(),
+        ),
         endsConversation = true,
         run = {
-            endConversation()
-            // An ending tool never reports a result: the conversation is over by the time it
-            // runs, so there is no follow-up request to carry one.
+            // The coordinator releases the session before running an ending action, so there is
+            // nothing left to report back.
             ""
         },
     )
 
-    private fun setSpeechSpeedTool(settings: Settings) = ChatTool(
-        name = "set_speech_speed",
-        description = VOICE_CONTEXT + "Change how fast this app speaks its replies. The new rate " +
-            "applies from the next reply, not the one being spoken.",
-        parameters = JSONObject()
-            .put("type", "object")
-            .put(
-                "properties",
-                JSONObject().put(
-                    "speed",
-                    JSONObject()
-                        .put("type", "number")
-                        .put(
-                            "description",
-                            "The speaking rate, from $MINIMUM_TTS_SPEED to $MAXIMUM_TTS_SPEED, " +
-                                "where 1.0 is the normal rate.",
-                        ),
-                ),
-            )
-            .put("required", JSONArray().put("speed")),
+    private fun setSpeechSpeedTool(settings: Settings) = ColloquyToolDefinition(
+        declaration = ColloquyTool(
+            name = "set_speech_speed",
+            description = VOICE_CONTEXT + "Change how fast this app speaks its replies. The new " +
+                "rate applies from the next reply, not the one being spoken.",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject().put(
+                        "speed",
+                        JSONObject()
+                            .put("type", "number")
+                            .put(
+                                "description",
+                                "The speaking rate, from $MINIMUM_SPEECH_SPEED to " +
+                                    "$MAXIMUM_SPEECH_SPEED, where 1.0 is the normal rate.",
+                            ),
+                    ),
+                )
+                .put("required", JSONArray().put("speed")),
+        ),
         run = { arguments ->
             val requested = arguments.optDouble("speed", Double.NaN)
             if (requested.isNaN()) {
@@ -221,31 +194,33 @@ object ChatTools {
                 // The stored value is rounded to the two decimals the reply reports, so the bot
                 // tells the user the rate that the app actually speaks at.
                 val stored = (requested.coerceIn(
-                    MINIMUM_TTS_SPEED.toDouble(),
-                    MAXIMUM_TTS_SPEED.toDouble(),
+                    MINIMUM_SPEECH_SPEED.toDouble(),
+                    MAXIMUM_SPEECH_SPEED.toDouble(),
                 ) * 100).roundToInt() / 100f
-                settings.ttsSpeed = stored
+                settings.speechSpeed = stored
                 "The speech speed is now ${"%.2f".format(stored)}x."
             }
         },
     )
 
-    private fun setTonesTool(settings: Settings) = ChatTool(
-        name = "set_tones",
-        description = VOICE_CONTEXT + "Turn this app's tones on or off. The tones mark listening, " +
-            "thinking and errors; the spoken replies are not affected.",
-        parameters = JSONObject()
-            .put("type", "object")
-            .put(
-                "properties",
-                JSONObject().put(
-                    "enabled",
-                    JSONObject()
-                        .put("type", "boolean")
-                        .put("description", "Whether the tones should be on."),
-                ),
-            )
-            .put("required", JSONArray().put("enabled")),
+    private fun setTonesTool(settings: Settings) = ColloquyToolDefinition(
+        declaration = ColloquyTool(
+            name = "set_tones",
+            description = VOICE_CONTEXT + "Turn this app's tones on or off. The tones mark listening, " +
+                "thinking and errors; the spoken replies are not affected.",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject().put(
+                        "enabled",
+                        JSONObject()
+                            .put("type", "boolean")
+                            .put("description", "Whether the tones should be on."),
+                    ),
+                )
+                .put("required", JSONArray().put("enabled")),
+        ),
         run = { arguments ->
             val enabled = arguments.opt("enabled") as? Boolean
             when (enabled) {
@@ -262,12 +237,14 @@ object ChatTools {
         },
     )
 
-    private fun getLocationTool(context: Context) = ChatTool(
-        name = "get_location",
-        description = VOICE_CONTEXT + "Get the phone's current position. Use it when the user asks " +
-            "where they are. Answer with the place if you can tell it, or with the coordinates " +
-            "otherwise.",
-        parameters = noParameters(),
+    private fun getLocationTool(context: Context) = ColloquyToolDefinition(
+        declaration = ColloquyTool(
+            name = "get_location",
+            description = VOICE_CONTEXT + "Get the phone's current position. Use it when the user " +
+                "asks where they are. Answer with the place if you can tell it, or with the " +
+                "coordinates otherwise.",
+            parameters = noParameters(),
+        ),
         run = { locationResult(context) },
     )
 
@@ -275,31 +252,33 @@ object ChatTools {
         .put("type", "object")
         .put("properties", JSONObject())
 
-    private fun setTimerTool(context: Context) = ChatTool(
-        name = "set_timer",
-        description = VOICE_CONTEXT + "Set a countdown timer on the phone. It rings in the clock " +
-            "app once the time is up.",
-        parameters = JSONObject()
-            .put("type", "object")
-            .put(
-                "properties",
-                JSONObject()
-                    .put(
-                        "seconds",
-                        JSONObject()
-                            .put("type", "integer")
-                            .put("minimum", 1)
-                            .put("maximum", MAXIMUM_TIMER_SECONDS)
-                            .put("description", "How long the timer should run, in seconds."),
-                    )
-                    .put(
-                        "label",
-                        JSONObject()
-                            .put("type", "string")
-                            .put("description", "What the timer is for, shown while it runs."),
-                    ),
-            )
-            .put("required", JSONArray().put("seconds")),
+    private fun setTimerTool(context: Context) = ColloquyToolDefinition(
+        declaration = ColloquyTool(
+            name = "set_timer",
+            description = VOICE_CONTEXT + "Set a countdown timer on the phone. It rings in the " +
+                "clock app once the time is up.",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "seconds",
+                            JSONObject()
+                                .put("type", "integer")
+                                .put("minimum", 1)
+                                .put("maximum", MAXIMUM_TIMER_SECONDS)
+                                .put("description", "How long the timer should run, in seconds."),
+                        )
+                        .put(
+                            "label",
+                            JSONObject()
+                                .put("type", "string")
+                                .put("description", "What the timer is for, shown while it runs."),
+                        ),
+                )
+                .put("required", JSONArray().put("seconds")),
+        ),
         run = { arguments ->
             val seconds = arguments.optInt("seconds", 0)
             if (seconds !in 1..MAXIMUM_TIMER_SECONDS) {
@@ -316,49 +295,51 @@ object ChatTools {
         },
     )
 
-    private fun setAlarmTool(context: Context) = ChatTool(
-        name = "set_alarm",
-        description = VOICE_CONTEXT + "Set an alarm on the phone. It rings in the clock app at " +
-            "the given time. Use minutes_from_now for alarms relative to now, such as 'in ten " +
-            "minutes' or 'in two hours'. Otherwise give the hour and minute in local time. Give " +
-            "either hour and minute or minutes_from_now, not both.",
-        parameters = JSONObject()
-            .put("type", "object")
-            .put(
-                "properties",
-                JSONObject()
-                    .put(
-                        "hour",
-                        JSONObject()
-                            .put("type", "integer")
-                            .put("description", "The hour of the alarm, from 0 to 23."),
-                    )
-                    .put(
-                        "minute",
-                        JSONObject()
-                            .put("type", "integer")
-                            .put("description", "The minute of the alarm, from 0 to 59."),
-                    )
-                    .put(
-                        "minutes_from_now",
-                        JSONObject()
-                            .put("type", "integer")
-                            .put("minimum", 1)
-                            .put("maximum", MAXIMUM_ALARM_MINUTES_FROM_NOW)
-                            .put(
-                                "description",
-                                "How many minutes from now the alarm should ring, from 1 to " +
-                                    "$MAXIMUM_ALARM_MINUTES_FROM_NOW. Use this for alarms " +
-                                    "relative to now.",
-                            ),
-                    )
-                    .put(
-                        "label",
-                        JSONObject()
-                            .put("type", "string")
-                            .put("description", "What the alarm is for, shown when it rings."),
-                    ),
-            ),
+    private fun setAlarmTool(context: Context) = ColloquyToolDefinition(
+        declaration = ColloquyTool(
+            name = "set_alarm",
+            description = VOICE_CONTEXT + "Set an alarm on the phone. It rings in the clock app " +
+                "at the given time. Use minutes_from_now for alarms relative to now, such as 'in " +
+                "ten minutes' or 'in two hours'. Otherwise give the hour and minute in local " +
+                "time. Give either hour and minute or minutes_from_now, not both.",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject()
+                        .put(
+                            "hour",
+                            JSONObject()
+                                .put("type", "integer")
+                                .put("description", "The hour of the alarm, from 0 to 23."),
+                        )
+                        .put(
+                            "minute",
+                            JSONObject()
+                                .put("type", "integer")
+                                .put("description", "The minute of the alarm, from 0 to 59."),
+                        )
+                        .put(
+                            "minutes_from_now",
+                            JSONObject()
+                                .put("type", "integer")
+                                .put("minimum", 1)
+                                .put("maximum", MAXIMUM_ALARM_MINUTES_FROM_NOW)
+                                .put(
+                                    "description",
+                                    "How many minutes from now the alarm should ring, from 1 to " +
+                                        "$MAXIMUM_ALARM_MINUTES_FROM_NOW. Use this for alarms " +
+                                        "relative to now.",
+                                ),
+                        )
+                        .put(
+                            "label",
+                            JSONObject()
+                                .put("type", "string")
+                                .put("description", "What the alarm is for, shown when it rings."),
+                        ),
+                ),
+        ),
         run = { arguments ->
             val hasClockTime = arguments.has("hour") || arguments.has("minute")
             val hasMinutesFromNow = arguments.has("minutes_from_now")
@@ -383,12 +364,14 @@ object ChatTools {
                         // Rounding to the nearest minute matches the clock display the user reads,
                         // so "in ten minutes" set at 04:47:40 rings at 04:58; the clock app only
                         // accepts an hour and a minute anyway.
-                        val alarmTime = ZonedDateTime.now()
-                            .plusMinutes(minutes.toLong())
-                            .plusSeconds(30)
-                            .truncatedTo(ChronoUnit.MINUTES)
-                        requestedHour = alarmTime.hour
-                        requestedMinute = alarmTime.minute
+                        val alarmTime = Calendar.getInstance().apply {
+                            add(Calendar.MINUTE, minutes)
+                            add(Calendar.SECOND, 30)
+                            set(Calendar.SECOND, 0)
+                            set(Calendar.MILLISECOND, 0)
+                        }
+                        requestedHour = alarmTime.get(Calendar.HOUR_OF_DAY)
+                        requestedMinute = alarmTime.get(Calendar.MINUTE)
                         error = null
                     }
                 } else {
@@ -421,35 +404,35 @@ object ChatTools {
 
     private fun callNumberTool(
         context: Context,
-        endConversation: () -> Unit,
         onEndingFailure: (String) -> Unit,
-    ) = ChatTool(
-        name = "call_number",
-        description = VOICE_CONTEXT + "Call a phone number. Read the number aloud in your reply " +
-            "before calling it, so the user can check it. The conversation ends and the call " +
-            "starts once your reply has been spoken.",
-        parameters = JSONObject()
-            .put("type", "object")
-            .put(
-                "properties",
-                JSONObject().put(
-                    "number",
-                    JSONObject()
-                        .put("type", "string")
-                        .put(
-                            "description",
-                            "The number to dial, in international format when possible.",
-                        ),
-                ),
-            )
-            .put("required", JSONArray().put("number")),
+    ) = ColloquyToolDefinition(
+        declaration = ColloquyTool(
+            name = "call_number",
+            description = VOICE_CONTEXT + "Call a phone number. Read the number aloud in your " +
+                "reply before calling it, so the user can check it. The conversation ends and " +
+                "the call starts once your reply has been spoken.",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject().put(
+                        "number",
+                        JSONObject()
+                            .put("type", "string")
+                            .put(
+                                "description",
+                                "The number to dial, in international format when possible.",
+                            ),
+                    ),
+                )
+                .put("required", JSONArray().put("number")),
+        ),
         endsConversation = true,
         run = { arguments ->
             // optString would turn a JSON null into the string "null", which must not be dialled.
             val number = (arguments.opt("number") as? String)?.trim().orEmpty()
-            // The conversation ends before the dialler opens, because the call takes the
-            // microphone, the call mode and the audio focus from this app.
-            endConversation()
+            // The coordinator has already released the conversation before this action runs, so
+            // the call opens without the app holding the microphone, call mode or audio focus.
             val failure = when {
                 number.isEmpty() -> "I did not have a phone number to call."
                 !context.hasPermission(Manifest.permission.CALL_PHONE) ->
@@ -464,36 +447,37 @@ object ChatTools {
     private fun callContactTool(
         context: Context,
         settings: Settings,
-        endConversation: () -> Unit,
         onEndingFailure: (String) -> Unit,
         onPendingCall: (PendingCall) -> Unit,
-    ) = ChatTool(
-        name = "call_contact",
-        description = VOICE_CONTEXT + "Call one of the user's contacts by name. Say the contact's " +
-            "name aloud in your reply before calling them, so the user can check it. Send the " +
-            "name only: the number stays on the phone and you never see it. The conversation " +
-            "ends and the call starts once your reply has been spoken.",
-        parameters = JSONObject()
-            .put("type", "object")
-            .put(
-                "properties",
-                JSONObject().put(
-                    "name",
-                    JSONObject()
-                        .put("type", "string")
-                        .put(
-                            "description",
-                            "The contact's name as the user said it, which can be their full name " +
-                                "or the beginning of it.",
-                        ),
-                ),
-            )
-            .put("required", JSONArray().put("name")),
+    ) = ColloquyToolDefinition(
+        declaration = ColloquyTool(
+            name = "call_contact",
+            description = VOICE_CONTEXT + "Call one of the user's contacts by name. Say the " +
+                "contact's name aloud in your reply before calling them, so the user can check " +
+                "it. Send the name only: the number stays on the phone and you never see it. " +
+                "The conversation ends and the call starts once your reply has been spoken.",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject().put(
+                        "name",
+                        JSONObject()
+                            .put("type", "string")
+                            .put(
+                                "description",
+                                "The contact's name as the user said it, which can be their full " +
+                                    "name or the beginning of it.",
+                            ),
+                    ),
+                )
+                .put("required", JSONArray().put("name")),
+        ),
         endsConversation = true,
         // The address book decides whether there is a call to make at all, which the conversation
         // has to know before the reply is spoken: a name that resolves to nothing, to several
-        // contacts or to several that share one name is a question back to the user, not the end of
-        // the conversation.
+        // contacts or to several that share one name is a question back to the user, not the
+        // end of the conversation.
         check = { arguments ->
             // optString would turn a JSON null into the string "null", which would then be looked
             // up as a contact.
@@ -504,7 +488,6 @@ object ChatTools {
                     settings = settings,
                     contact = contact,
                     number = number,
-                    endConversation = endConversation,
                     onEndingFailure = onEndingFailure,
                     onPendingCall = onPendingCall,
                 )
@@ -519,37 +502,38 @@ object ChatTools {
 
     private fun navigateToTool(
         context: Context,
-        endConversation: () -> Unit,
         onEndingFailure: (String) -> Unit,
-    ) = ChatTool(
-        name = "navigate_to",
-        description = VOICE_CONTEXT + "Open Google Maps with driving directions to a place. Say " +
-            "the destination aloud in your reply before opening it, so the user can check it: " +
-            "Maps picks the place out of free text, and a vague name can match the wrong one. " +
-            "The conversation ends and Maps opens once your reply has been spoken.",
-        parameters = JSONObject()
-            .put("type", "object")
-            .put(
-                "properties",
-                JSONObject().put(
-                    "destination",
-                    JSONObject()
-                        .put("type", "string")
-                        .put(
-                            "description",
-                            "The place to drive to, as a name or as an address.",
-                        ),
-                ),
-            )
-            .put("required", JSONArray().put("destination")),
+    ) = ColloquyToolDefinition(
+        declaration = ColloquyTool(
+            name = "navigate_to",
+            description = VOICE_CONTEXT + "Open Google Maps with driving directions to a place. " +
+                "Say the destination aloud in your reply before opening it, so the user can " +
+                "check it: Maps picks the place out of free text, and a vague name can match " +
+                "the wrong one. The conversation ends and Maps opens once your reply has been " +
+                "spoken.",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject().put(
+                        "destination",
+                        JSONObject()
+                            .put("type", "string")
+                            .put(
+                                "description",
+                                "The place to drive to, as a name or as an address.",
+                            ),
+                    ),
+                )
+                .put("required", JSONArray().put("destination")),
+        ),
         endsConversation = true,
         run = { arguments ->
             // optString would turn a JSON null into the string "null", which Maps would then
             // search for as a place name.
             val destination = (arguments.opt("destination") as? String)?.trim().orEmpty()
-            // The conversation ends before Maps opens, because the app holds the microphone, the
-            // call mode and the audio focus, and Maps covers the conversation screen anyway.
-            endConversation()
+            // The coordinator has already released the conversation before this action runs, and
+            // Maps covers the conversation screen anyway.
             val failure = if (destination.isEmpty()) {
                 "I did not have a destination to navigate to."
             } else {
@@ -571,24 +555,23 @@ object ChatTools {
 
     private fun resumeMusicTool(
         context: Context,
-        endConversation: () -> Unit,
         onEndingFailure: (String) -> Unit,
-    ) = ChatTool(
-        name = "resume_music",
-        description = VOICE_CONTEXT + "Resume the music app where it left off. Use it when the user " +
-            "asks to play music, their liked songs or to carry on with what was playing. It " +
-            "continues what the music app played last and cannot pick a song. The conversation " +
-            "ends and the music starts once your reply has been spoken.",
-        parameters = noParameters(),
+    ) = ColloquyToolDefinition(
+        declaration = ColloquyTool(
+            name = "resume_music",
+            description = VOICE_CONTEXT + "Resume the music app where it left off. Use it when " +
+                "the user asks to play music, their liked songs or to carry on with what was " +
+                "playing. It continues what the music app played last and cannot pick a song. " +
+                "The conversation ends and the music starts once your reply has been spoken.",
+            parameters = noParameters(),
+        ),
         endsConversation = true,
         run = {
-            // The conversation ends before the key, because the key goes to the last media session
-            // that played and Graham's own session is still registered until the screen releases
-            // it, which would send the key back here.
-            endConversation()
-            // The session goes away a frame after the state becomes Idle, so the key waits for the
-            // count rather than for a fixed delay, which would either slow every resume down or
-            // race the release.
+            // The coordinator has already released the conversation before this action runs, so
+            // the key goes to the last media session that played rather than back to Graham.
+            // The session goes away a frame after the state becomes Idle, so the key waits for
+            // the count rather than for a fixed delay, which would either slow every resume down
+            // or race the release.
             val released = withTimeoutOrNull(MEDIA_KEY_TIMEOUT_MILLISECONDS) {
                 ConversationMediaSession.liveCount.first { it == 0 }
             }
@@ -611,38 +594,38 @@ object ChatTools {
     private fun playSongTool(
         context: Context,
         settings: Settings,
-        endConversation: () -> Unit,
         onEndingFailure: (String) -> Unit,
-    ) = ChatTool(
-        name = "play_song",
-        description = VOICE_CONTEXT + "Play one song in Spotify. Use it when the user asks for a " +
-            "particular song. It cannot play artists, albums or playlists, so for an artist pick " +
-            "one of their well-known songs or say that it cannot; use resume_music for the user's " +
-            "liked songs or for \"play some music\". The conversation ends and the song starts " +
-            "once your reply has been spoken.",
-        parameters = JSONObject()
-            .put("type", "object")
-            .put(
-                "properties",
-                JSONObject().put(
-                    "query",
-                    JSONObject()
-                        .put("type", "string")
-                        .put(
-                            "description",
-                            "The song to play, as a title and artist when the user gave both.",
-                        ),
-                ),
-            )
-            .put("required", JSONArray().put("query")),
+    ) = ColloquyToolDefinition(
+        declaration = ColloquyTool(
+            name = "play_song",
+            description = VOICE_CONTEXT + "Play one song in Spotify. Use it when the user asks " +
+                "for a particular song. It cannot play artists, albums or playlists, so for an " +
+                "artist pick one of their well-known songs or say that it cannot; use " +
+                "resume_music for the user's liked songs or for \"play some music\". The " +
+                "conversation ends and the song starts once your reply has been spoken.",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject().put(
+                        "query",
+                        JSONObject()
+                            .put("type", "string")
+                            .put(
+                                "description",
+                                "The song to play, as a title and artist when the user gave both.",
+                            ),
+                    ),
+                )
+                .put("required", JSONArray().put("query")),
+        ),
         endsConversation = true,
         run = { arguments ->
             // optString would turn a JSON null into the string "null", which Spotify would then
             // search for as a song title.
             val query = (arguments.opt("query") as? String)?.trim().orEmpty()
-            // The conversation ends before the lookup, because the lookup is a wait the user
-            // spends in silence, and Spotify takes the audio focus for the playback anyway.
-            endConversation()
+            // The coordinator has already released the conversation before this action runs, so
+            // the lookup does not hold the audio focus and Spotify can take it for playback.
             val failure = when {
                 query.isEmpty() -> "I did not have a song to play."
                 settings.spotifyClientId.isBlank() || settings.spotifyClientSecret.isBlank() ->
@@ -662,18 +645,20 @@ object ChatTools {
 
     private fun startSymphonyTool(
         settings: Settings,
-        endConversation: () -> Unit,
         onSymphonyRequested: () -> Unit,
-    ) = ChatTool(
-        name = "start_symphony",
-        description = VOICE_CONTEXT + "Switch to Symphony mode, which reads the replies of the " +
-            "tickets that need input. Use it when the user asks to switch to Symphony mode. The " +
-            "conversation ends and Symphony mode starts once your reply has been spoken.",
-        parameters = noParameters(),
+    ) = ColloquyToolDefinition(
+        declaration = ColloquyTool(
+            name = "start_symphony",
+            description = VOICE_CONTEXT + "Switch to Symphony mode, which reads the replies of " +
+                "the tickets that need input. Use it when the user asks to switch to Symphony " +
+                "mode. The conversation ends and Symphony mode starts once your reply has been " +
+                "spoken.",
+            parameters = noParameters(),
+        ),
         endsConversation = true,
-        // Symphony's own start reads the same two settings and reports the same thing when they are
-        // missing, so the check is here rather than after the reply: a mode that cannot start is a
-        // question back to the user, not the end of the conversation.
+        // Symphony's own start reads the same two settings and reports the same thing when they
+        // are missing, so the check is here rather than after the reply: a mode that cannot
+        // start is a question back to the user, not the end of the conversation.
         check = {
             if (settings.symphonyBaseUrl.isBlank() || settings.symphonyApiToken.isBlank()) {
                 ToolCheck(
@@ -685,11 +670,9 @@ object ChatTools {
             }
         },
         run = {
-            // The request is recorded before the conversation ends, so the Idle the hangup leaves
-            // is the one that carries it out: the chat's screen switches to Symphony there, after
-            // it has released the foreground service the two modes share.
+            // The coordinator releases the conversation before this action runs, and the activity
+            // routes to Symphony when the request is consumed.
             onSymphonyRequested()
-            endConversation()
             ""
         },
     )
@@ -708,6 +691,9 @@ private suspend fun startSpotifySong(
         val trackUri = withContext(Dispatchers.IO) {
             findSpotifyTrack(clientId, clientSecret, query)
         }
+        // A Stop or disconnect may have cancelled the ending action while the lookup ran; do not
+        // open Spotify after the conversation has stopped owning it.
+        currentCoroutineContext().ensureActive()
         // Only a track's link starts playback: an artist, album or playlist link with :play opens
         // that page instead, which is why the search asks for a track.
         startApp(
@@ -765,12 +751,28 @@ private suspend fun requestSpotifyToken(clientId: String, clientSecret: String):
     val request = Request.Builder()
         .url(SPOTIFY_TOKEN_URL)
         .header("Authorization", "Basic $credentials")
-        .post("grant_type=client_credentials".toRequestBody(SPOTIFY_FORM_MEDIA_TYPE))
+        .post(oneShotBody("grant_type=client_credentials", SPOTIFY_FORM_MEDIA_TYPE))
         .build()
     return spotifyHttpClient.newCall(request).awaitBody { response ->
         val body = response.body?.string().orEmpty()
         if (!response.isSuccessful) throw spotifyFailure(response.code, body)
         parseSpotifyToken(body) ?: throw IOException("Spotify returned no access token.")
+    }
+}
+
+// One-shot stops OkHttp from replaying the token request after a 503 with Retry-After: 0.
+private fun oneShotBody(text: String, mediaType: MediaType): RequestBody {
+    val bytes = text.toByteArray(Charsets.UTF_8)
+    return object : RequestBody() {
+        override fun contentType(): MediaType = mediaType
+
+        override fun contentLength(): Long = bytes.size.toLong()
+
+        override fun writeTo(sink: BufferedSink) {
+            sink.write(bytes)
+        }
+
+        override fun isOneShot(): Boolean = true
     }
 }
 
@@ -904,15 +906,13 @@ private fun callContactEnding(
     settings: Settings,
     contact: Contact,
     number: ContactNumber,
-    endConversation: () -> Unit,
     onEndingFailure: (String) -> Unit,
     onPendingCall: (PendingCall) -> Unit,
 ): suspend () -> String {
     val label = numberLabel(context, number)
     return {
-        // The conversation ends before the dialler opens, because the call takes the microphone,
-        // the call mode and the audio focus from this app.
-        endConversation()
+        // The coordinator has already released the conversation before this action runs, so the
+        // call opens without the app holding the microphone, call mode or audio focus.
         if (contact.displayName in settings.callContactWhitelistNames) {
             val failure = callContactNumber(context, number.number)
             if (failure != null) onEndingFailure(failure)
@@ -1085,17 +1085,26 @@ private suspend fun awaitCurrentLocation(
     context: Context,
     locationManager: LocationManager,
     provider: String,
-): Location? = suspendCancellableCoroutine { continuation ->
-    val cancellationSignal = CancellationSignal()
-    continuation.invokeOnCancellation { cancellationSignal.cancel() }
-    LocationManagerCompat.getCurrentLocation(
-        locationManager,
-        provider,
-        cancellationSignal,
-        ContextCompat.getMainExecutor(context),
-    ) { location ->
-        // The timeout cancels the await, and the framework can still deliver a fix after that.
-        if (continuation.isActive) continuation.resume(location)
+): Location? {
+    if (ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_FINE_LOCATION) !=
+            PackageManager.PERMISSION_GRANTED &&
+        ContextCompat.checkSelfPermission(context, Manifest.permission.ACCESS_COARSE_LOCATION) !=
+            PackageManager.PERMISSION_GRANTED
+    ) {
+        return null
+    }
+    return suspendCancellableCoroutine { continuation ->
+        val cancellationSignal = CancellationSignal()
+        continuation.invokeOnCancellation { cancellationSignal.cancel() }
+        LocationManagerCompat.getCurrentLocation(
+            locationManager,
+            provider,
+            cancellationSignal,
+            ContextCompat.getMainExecutor(context),
+        ) { location ->
+            // The timeout cancels the await, and the framework can still deliver a fix after that.
+            if (continuation.isActive) continuation.resume(location)
+        }
     }
 }
 

@@ -123,9 +123,11 @@ class ClipPlayer(
     apiToken: String,
 ) {
     // Redirects are not followed, so the token cannot be carried to another host by a 3xx from the
-    // daemon; the daemon answers every clip itself.
+    // daemon; the daemon answers every clip itself. Connection retries are off because a clip is
+    // never retried.
     private val httpClient = OkHttpClient.Builder()
         .followRedirects(false)
+        .retryOnConnectionFailure(false)
         .connectTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .readTimeout(REQUEST_TIMEOUT_SECONDS, TimeUnit.SECONDS)
         .build()
