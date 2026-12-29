@@ -52,6 +52,8 @@ data class SymphonyComment(
     val kind: String?,
     val unread: Boolean,
     val body: String,
+    /** The listening script of an agent reply, or null when the daemon has none stored. */
+    val spokenSummary: String?,
 )
 
 /** One ticket with every comment, from the detail endpoint. */
@@ -200,6 +202,21 @@ class SymphonyClient(baseUrl: String, apiToken: String) {
             )
         }
 
+    /**
+     * Returns the listening script of the agent reply [commentId], generating and storing it on
+     * the daemon when it is missing.
+     */
+    suspend fun requestSpokenSummary(ticketId: String, commentId: String): String? =
+        withContext(Dispatchers.IO) {
+            val response = JSONObject(
+                post(
+                    apiUrl("tickets", ticketId, "comments", commentId, "spoken-summary"),
+                    JSONObject().toString(),
+                ),
+            )
+            (response.opt("spoken_summary") as? String)?.takeIf { it.isNotBlank() }
+        }
+
     /** Moves the ticket's seen marker to [commentId], which is what clears its unread badge. */
     suspend fun markSeen(ticketId: String, commentId: String): Unit = withContext(Dispatchers.IO) {
         post(
@@ -334,6 +351,8 @@ class SymphonyClient(baseUrl: String, apiToken: String) {
                 kind = if (comment.isNull("kind")) null else comment.getString("kind"),
                 unread = comment.getBoolean("unread"),
                 body = comment.getString("body"),
+                spokenSummary = (comment.opt("spoken_summary") as? String)
+                    ?.takeIf { it.isNotBlank() },
             )
         }
     }
