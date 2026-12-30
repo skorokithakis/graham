@@ -56,6 +56,11 @@ private const val VOICE_CONTEXT =
 private const val GPS_TIMEOUT_MILLISECONDS = 7_000L
 private const val LOCATION_TIMEOUT_MILLISECONDS = 10_000L
 
+// The model sends the list and its reply reads every place back, so a long list would both be
+// spoken back in full and take long to rank; the schema advertises the same limit so a request the
+// schema allows is never refused here.
+private const val MAXIMUM_RANKED_PLACES = 50
+
 // A day is the longest timer the app offers, so a misheard number does not ask the clock app for a
 // timer the user would cancel long before it rings.
 private const val MAXIMUM_TIMER_SECONDS = 86_400
@@ -138,6 +143,7 @@ internal object PhoneTools {
         setSpeechSpeedTool(settings),
         setTonesTool(settings),
         getLocationTool(context),
+        rankByDistanceTool(context),
         setTimerTool(context),
         setAlarmTool(context),
         callNumberTool(context, onEndingFailure),
@@ -246,6 +252,89 @@ internal object PhoneTools {
             parameters = noParameters(),
         ),
         run = { locationResult(context) },
+    )
+
+    private fun rankByDistanceTool(context: Context) = ColloquyToolDefinition(
+        declaration = ColloquyTool(
+            name = "rank_by_distance",
+            description = VOICE_CONTEXT + "Rank a list of known places by straight-line " +
+                "distance from the phone's current position, nearest first. Use it when the " +
+                "user wants to know which of several known places is closest. Distances are " +
+                "straight-line, not travel distances.",
+            parameters = JSONObject()
+                .put("type", "object")
+                .put(
+                    "properties",
+                    JSONObject().put(
+                        "places",
+                        JSONObject()
+                            .put("type", "array")
+                            .put("minItems", 1)
+                            .put("maxItems", MAXIMUM_RANKED_PLACES)
+                            .put(
+                                "description",
+                                "The places to rank, from 1 to $MAXIMUM_RANKED_PLACES.",
+                            )
+                            .put(
+                                "items",
+                                JSONObject()
+                                    .put("type", "object")
+                                    .put(
+                                        "properties",
+                                        JSONObject()
+                                            .put(
+                                                "name",
+                                                JSONObject()
+                                                    .put("type", "string")
+                                                    .put(
+                                                        "description",
+                                                        "The name of the place.",
+                                                    ),
+                                            )
+                                            .put(
+                                                "latitude",
+                                                JSONObject()
+                                                    .put("type", "number")
+                                                    .put("minimum", -90)
+                                                    .put("maximum", 90)
+                                                    .put(
+                                                        "description",
+                                                        "The place's latitude in degrees.",
+                                                    ),
+                                            )
+                                            .put(
+                                                "longitude",
+                                                JSONObject()
+                                                    .put("type", "number")
+                                                    .put("minimum", -180)
+                                                    .put("maximum", 180)
+                                                    .put(
+                                                        "description",
+                                                        "The place's longitude in degrees.",
+                                                    ),
+                                            ),
+                                    )
+                                    .put(
+                                        "required",
+                                        JSONArray()
+                                            .put("name")
+                                            .put("latitude")
+                                            .put("longitude"),
+                                    ),
+                            ),
+                    ),
+                )
+                .put("required", JSONArray().put("places")),
+        ),
+        run = { arguments ->
+            when (val places = parsePlaces(arguments)) {
+                is PlaceListResult.Invalid -> places.message
+                is PlaceListResult.Places -> when (val outcome = acquireLocation(context)) {
+                    is LocationOutcome.Failure -> outcome.message
+                    is LocationOutcome.Fix -> rankPlaces(places.places, outcome.location)
+                }
+            }
+        },
     )
 
     private fun noParameters(): JSONObject = JSONObject()
@@ -1053,14 +1142,30 @@ private fun startApp(context: Context, intent: Intent, unavailable: String): Str
         unavailable
     }
 
-private suspend fun locationResult(context: Context): String {
+private suspend fun locationResult(context: Context): String =
+    when (val outcome = acquireLocation(context)) {
+        is LocationOutcome.Failure -> outcome.message
+        is LocationOutcome.Fix ->
+            "Latitude ${outcome.location.latitude}, longitude ${outcome.location.longitude}, " +
+                "accurate to about ${outcome.location.accuracy.roundToInt()} metres."
+    }
+
+private sealed interface LocationOutcome {
+    data class Fix(val location: Location) : LocationOutcome
+
+    data class Failure(val message: String) : LocationOutcome
+}
+
+private suspend fun acquireLocation(context: Context): LocationOutcome {
     val canUseFine = context.hasPermission(Manifest.permission.ACCESS_FINE_LOCATION)
     val canUseCoarse = context.hasPermission(Manifest.permission.ACCESS_COARSE_LOCATION)
     if (!canUseFine && !canUseCoarse) {
-        return "The location permission is not granted, so I cannot tell where you are."
+        return LocationOutcome.Failure(
+            "The location permission is not granted, so I cannot tell where you are.",
+        )
     }
     val locationManager = context.getSystemService(LocationManager::class.java)
-        ?: return "This phone has no location service."
+        ?: return LocationOutcome.Failure("This phone has no location service.")
     // GPS is the precise provider and is preferred, but only the fine permission allows it; the
     // network provider is the fallback that a coarse-only permission can still use.
     val location = withTimeoutOrNull(LOCATION_TIMEOUT_MILLISECONDS) {
@@ -1076,9 +1181,91 @@ private suspend fun locationResult(context: Context): String {
         } else {
             null
         }
-    } ?: return "I could not get a location fix within ${LOCATION_TIMEOUT_MILLISECONDS / 1000} seconds."
-    return "Latitude ${location.latitude}, longitude ${location.longitude}, " +
-        "accurate to about ${location.accuracy.roundToInt()} metres."
+    } ?: return LocationOutcome.Failure(
+        "I could not get a location fix within ${LOCATION_TIMEOUT_MILLISECONDS / 1000} seconds.",
+    )
+    return LocationOutcome.Fix(location)
+}
+
+internal data class Place(val name: String, val latitude: Double, val longitude: Double)
+
+internal sealed interface PlaceListResult {
+    data class Places(val places: List<Place>) : PlaceListResult
+
+    data class Invalid(val message: String) : PlaceListResult
+}
+
+internal fun parsePlaces(arguments: JSONObject): PlaceListResult {
+    val places = arguments.optJSONArray("places")
+    if (places == null || places.length() == 0) {
+        return PlaceListResult.Invalid("I did not have any places to rank.")
+    }
+    if (places.length() > MAXIMUM_RANKED_PLACES) {
+        return PlaceListResult.Invalid(
+            "I can rank at most $MAXIMUM_RANKED_PLACES places at once.",
+        )
+    }
+    val parsed = mutableListOf<Place>()
+    for (index in 0 until places.length()) {
+        val item = places.optJSONObject(index)
+            ?: return PlaceListResult.Invalid(
+                "Every place has to be given as a name, a latitude and a longitude.",
+            )
+        // optString would turn a JSON null into "null", which would then be spoken as a name.
+        val name = (item.opt("name") as? String)?.trim().orEmpty()
+        if (name.isEmpty()) {
+            return PlaceListResult.Invalid("Every place needs a name.")
+        }
+        if (name.contains('\n') || name.contains('\r')) {
+            return PlaceListResult.Invalid("A place name cannot contain a line break.")
+        }
+        val latitude = (item.opt("latitude") as? Number)?.toDouble()
+        val longitude = (item.opt("longitude") as? Number)?.toDouble()
+        if (latitude == null || longitude == null) {
+            return PlaceListResult.Invalid(
+                "The place \"$name\" needs a numeric latitude and longitude.",
+            )
+        }
+        if (latitude !in -90.0..90.0 || longitude !in -180.0..180.0) {
+            return PlaceListResult.Invalid(
+                "The place \"$name\" is out of range; latitude has to be between -90 and 90 " +
+                    "and longitude between -180 and 180.",
+            )
+        }
+        parsed.add(Place(name, latitude, longitude))
+    }
+    return PlaceListResult.Places(parsed)
+}
+
+private fun rankPlaces(places: List<Place>, location: Location): String {
+    val distance = FloatArray(1)
+    val ranked = places.map { place ->
+        Location.distanceBetween(
+            location.latitude,
+            location.longitude,
+            place.latitude,
+            place.longitude,
+            distance,
+        )
+        RankedPlace(place.name, place.latitude, place.longitude, distance[0])
+    }
+    return formatRankedPlaces(ranked, location.accuracy)
+}
+
+internal data class RankedPlace(
+    val name: String,
+    val latitude: Double,
+    val longitude: Double,
+    val distanceMetres: Float,
+)
+
+internal fun formatRankedPlaces(places: List<RankedPlace>, accuracyMetres: Float): String {
+    val lines = places.sortedBy { place -> place.distanceMetres }.mapIndexed { index, place ->
+        val kilometres = String.format(Locale.ROOT, "%.2f", place.distanceMetres / 1_000)
+        "${index + 1}. ${place.name}: $kilometres km (${place.latitude}, ${place.longitude})"
+    }
+    val accuracyLine = "Location accuracy: ${accuracyMetres.roundToInt()} metres."
+    return (lines + accuracyLine).joinToString("\n")
 }
 
 private suspend fun awaitCurrentLocation(

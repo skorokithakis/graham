@@ -66,7 +66,7 @@ before they are sent. The screen stays on while the mode runs.
 ## Tools
 
 The Colloquy session declares the phone tools (`hang_up`, `set_speech_speed`,
-`set_tones`, `get_location`, `set_timer`, `set_alarm`, `call_number`,
+`set_tones`, `get_location`, `rank_by_distance`, `set_timer`, `set_alarm`, `call_number`,
 `call_contact`, `navigate_to`, `resume_music`, `play_song` and `start_symphony`),
 `get_current_time`, the six `symphony_` ticket tools and, when configured, the
 home tools.
