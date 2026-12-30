@@ -66,9 +66,16 @@ private const val VAD_MODEL_FILE = "silero_vad.onnx"
 // The local speech detector ducks playback for a possible barge-in; the Colloquy server decides
 // turns and recognition from the streamed audio.
 private const val VAD_WINDOW_SIZE = 512
-private const val VAD_THRESHOLD = 0.5f
+// The library defaults (0.5 probability, 0.25 s) fired on background noise and on reply audio the
+// echo canceller let through over Bluetooth headsets and cars. Each false start ducks the reply and
+// sends speech.started, which opens the server's cancel decision and often cut the reply off. The
+// stricter values trade about a quarter second of extra duck latency on a real barge-in, and no
+// duck at all for very short or quiet interruptions, for fewer false starts; all microphone audio
+// is still streamed to the server either way. The values
+// are a first guess from SYM-798 and are expected to be tuned on the device.
+private const val VAD_THRESHOLD = 0.75f
 private const val VAD_MIN_SILENCE_DURATION = 1.0f
-private const val VAD_MIN_SPEECH_DURATION = 0.25f
+private const val VAD_MIN_SPEECH_DURATION = 0.5f
 private const val VAD_MAX_SPEECH_DURATION = 30.0f
 
 private const val RECORDER_START_FAILED_MESSAGE = "AudioRecord failed to start recording"
