@@ -11,7 +11,8 @@ Symphony daemon and Soniox speech recognition.
 ## Why Graham
 
 - **Hands-free conversation**: Colloquy decides when a turn starts and ends, and
-  Graham pauses playback when you start speaking so you can interrupt a reply.
+  Graham lowers the reply volume while you are speaking so the server can decide
+  whether to cancel it.
 - **Phone tools stay local**: the assistant can set timers and alarms, read
   location, call numbers and contacts, open Maps, control music, switch to
   Symphony voice and manage Symphony tickets, all from the same conversation.
@@ -41,7 +42,8 @@ while Colloquy is working on a reply.
 2. Speak naturally. The microphone streams 16 kHz mono PCM audio to the Colloquy
    server over a WebSocket at `/session`, authenticated with the Colloquy token
    in the `Authorization` header. On-device Silero VAD detects speech and
-   pauses any reply that is playing before reporting `speech.started`.
+   lowers the volume of any reply that is playing before reporting
+   `speech.started`, leaving the server to decide whether to cancel it.
 3. Colloquy returns the recognised transcript, decides when a turn is submitted
    and streams reply text and 24 kHz speech segments back as they are produced.
 4. If the assistant calls a tool, Graham runs it on the phone once, returns the

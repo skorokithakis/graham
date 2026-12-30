@@ -13,10 +13,9 @@ private class FakeColloquyAudioSink(
     val output = ByteArrayOutputStream()
     val writeSizes = mutableListOf<Int>()
     val discardRemainPaused = mutableListOf<Boolean>()
+    val volumes = mutableListOf<Float>()
     val requestedSpeeds = mutableListOf<Float>()
     var headFrames = 0L
-    var pauseCalls = 0
-    var resumeCalls = 0
     var releaseCalls = 0
     var acceptSpeed = true
     var failWrites = false
@@ -37,12 +36,8 @@ private class FakeColloquyAudioSink(
 
     override fun playbackHeadFrames(): Long = headFrames
 
-    override fun pause() {
-        pauseCalls++
-    }
-
-    override fun resume() {
-        resumeCalls++
+    override fun setVolume(volume: Float) {
+        volumes.add(volume)
     }
 
     override fun discardBuffered(remainPaused: Boolean) {
@@ -138,7 +133,7 @@ class ColloquyAudioTest {
     }
 
     @Test
-    fun countsResumesAndPausesOutputBeforeSpeechStarted() {
+    fun ducksOutputNestedAndWritesEverythingBeforeLastResume() {
         val sink = FakeColloquyAudioSink(bufferSizeBytes = 4800)
         val engine = ColloquyPlaybackEngine(sink, speechSpeed = 1.0f)
         val pcm = syntheticPcm(960)
@@ -146,32 +141,28 @@ class ColloquyAudioTest {
         engine.segmentStart(1, 1)
         engine.addAudio(1, pcm)
         assertTrue(engine.pump().wrote)
-        val writtenBeforePause = sink.output.toByteArray().size
 
-        assertTrue(engine.pauseForSpeech())
-        assertEquals(1, sink.pauseCalls)
-        assertFalse(engine.pump().wrote)
-        assertEquals(writtenBeforePause, sink.output.toByteArray().size)
-
-        assertTrue(engine.pauseForSpeech())
-        assertEquals(2, sink.pauseCalls)
-        assertTrue(engine.resume().isEmpty())
-        assertEquals(0, sink.resumeCalls)
-        assertFalse(engine.pump().wrote)
-
-        assertTrue(engine.resume().isEmpty())
-        assertEquals(1, sink.resumeCalls)
+        assertTrue(engine.duckForSpeech())
+        assertEquals(listOf(0.25f), sink.volumes)
         assertTrue(engine.pump().wrote)
         pumpUntilIdle(engine)
         assertArrayEquals(pcm, sink.output.toByteArray())
+
+        assertTrue(engine.duckForSpeech())
+        assertEquals(listOf(0.25f, 0.25f), sink.volumes)
+        assertTrue(engine.resume().isEmpty())
+        assertEquals(listOf(0.25f, 0.25f), sink.volumes)
+
+        assertTrue(engine.resume().isEmpty())
+        assertEquals(listOf(0.25f, 0.25f, 1.0f), sink.volumes)
     }
 
     @Test
-    fun finishesEmptySegmentsImmediatelyEvenWhilePaused() {
+    fun finishesEmptySegmentsImmediatelyWhileDucked() {
         val sink = FakeColloquyAudioSink(bufferSizeBytes = 4800)
         val engine = ColloquyPlaybackEngine(sink, speechSpeed = 1.0f)
 
-        assertTrue(engine.pauseForSpeech())
+        assertTrue(engine.duckForSpeech())
         engine.segmentStart(1, 1)
         assertEquals(listOf(progress(1, 0, true)), engine.segmentEnd(1))
         assertEquals(0, sink.output.toByteArray().size)
@@ -180,7 +171,7 @@ class ColloquyAudioTest {
         engine.segmentStart(1, 2)
         assertEquals(listOf(progress(2, 0, true)), engine.segmentEnd(2))
         assertTrue(engine.resume().isEmpty())
-        assertEquals(1, sink.resumeCalls)
+        assertEquals(listOf(0.25f, 1.0f), sink.volumes)
     }
 
     @Test
@@ -211,11 +202,13 @@ class ColloquyAudioTest {
         engine.segmentStart(1, 3)
         engine.addAudio(3, syntheticPcm(480))
         assertTrue(engine.pump().wrote)
-        assertTrue(engine.pauseForSpeech())
+        assertTrue(engine.duckForSpeech())
         assertTrue(engine.cancel(3).isEmpty())
-        assertEquals(listOf(false, true), sink.discardRemainPaused)
+        assertEquals(listOf(false, false), sink.discardRemainPaused)
+        assertEquals(listOf(0.25f), sink.volumes)
         assertTrue(engine.poll(nowMillis = 2_000).isEmpty())
         assertTrue(engine.resume().isEmpty())
+        assertEquals(listOf(0.25f, 1.0f), sink.volumes)
     }
 
     @Test
@@ -372,26 +365,27 @@ class ColloquyAudioTest {
     }
 
     @Test
-    fun silencingWhilePausedKeepsThePauseInEffect() {
+    fun silencingWhileDuckedKeepsTheDuckAndKeepsOutputPlaying() {
         val sink = FakeColloquyAudioSink(bufferSizeBytes = 4800)
         val engine = ColloquyPlaybackEngine(sink, speechSpeed = 1.0f)
 
         engine.segmentStart(1, 1)
         engine.addAudio(1, syntheticPcm(960))
         assertTrue(engine.pump().wrote)
-        assertTrue(engine.pauseForSpeech())
+        assertTrue(engine.duckForSpeech())
 
         val outcome = engine.silenceCurrentReply()
         assertTrue(outcome.silenced)
         assertEquals(listOf(progress(1, 0, true)), outcome.events)
-        assertEquals(listOf(true), sink.discardRemainPaused)
+        assertEquals(listOf(false), sink.discardRemainPaused)
+        assertEquals(listOf(0.25f), sink.volumes)
 
         assertTrue(engine.resume().isEmpty())
-        assertEquals(1, sink.resumeCalls)
+        assertEquals(listOf(0.25f, 1.0f), sink.volumes)
     }
 
     @Test
-    fun pausesPlaybackDelaysFinishUntilResume() {
+    fun progressAndFinishContinueWhileDucked() {
         val sink = FakeColloquyAudioSink(bufferSizeBytes = 4800)
         val engine = ColloquyPlaybackEngine(sink, speechSpeed = 1.0f)
 
@@ -403,11 +397,13 @@ class ColloquyAudioTest {
         sink.advanceHead(240)
 
         assertEquals(listOf(progress(1, 10, false)), engine.poll(nowMillis = 0))
-        assertTrue(engine.pauseForSpeech())
-        assertTrue(engine.poll(nowMillis = 5_000).isEmpty())
+        assertTrue(engine.duckForSpeech())
+        sink.advanceHead(120)
+        assertEquals(listOf(progress(1, 15, false)), engine.poll(nowMillis = 200))
+        sink.advanceHead(120)
+        assertEquals(listOf(progress(1, 20, true)), engine.poll(nowMillis = 400))
+        assertFalse(engine.hasActiveReply())
         assertTrue(engine.resume().isEmpty())
-        sink.advanceHead(240)
-        assertEquals(listOf(progress(1, 20, true)), engine.poll(nowMillis = 5_010))
     }
 
     @Test
@@ -487,32 +483,28 @@ class ColloquyAudioTest {
     }
 
     @Test
-    fun pauseExcludesTimeFromPermanentZeroWriteTimeout() {
+    fun duckedWriteStallFailsPlaybackAfterTimeout() {
         val sink = FakeColloquyAudioSink(bufferSizeBytes = 4800)
         val engine = ColloquyPlaybackEngine(sink, speechSpeed = 1.0f)
 
         engine.segmentStart(1, 1)
         engine.addAudio(1, syntheticPcm(960))
         sink.zeroWriteRemaining = 1_000_000
+        assertTrue(engine.duckForSpeech())
         assertFalse(engine.pump().wrote)
         assertTrue(engine.poll(nowMillis = 0).isEmpty())
-        assertTrue(engine.poll(nowMillis = 900).isEmpty())
-
-        assertTrue(engine.pauseForSpeech())
-        assertTrue(engine.poll(nowMillis = 5_000).isEmpty())
-        assertTrue(engine.resume().isEmpty())
-        assertFalse(engine.pump().wrote)
-        assertTrue(engine.poll(nowMillis = 10_001).isEmpty())
-        assertTrue(engine.poll(nowMillis = 10_999).isEmpty())
+        assertTrue(engine.poll(nowMillis = 999).isEmpty())
+        val failure = engine.poll(nowMillis = 1_000)
         assertEquals(
             listOf(ColloquyPlaybackEvent.Error("The audio output stopped responding")),
-            engine.poll(nowMillis = 11_001),
+            failure,
         )
         assertFalse(engine.hasActiveReply())
+        assertEquals(listOf(true), sink.discardRemainPaused)
     }
 
     @Test
-    fun pauseBetweenPollsExcludesHeadStallTimeout() {
+    fun duckedHeadStallFailsPlaybackAfterTimeout() {
         val sink = FakeColloquyAudioSink(bufferSizeBytes = 4800)
         val engine = ColloquyPlaybackEngine(sink, speechSpeed = 1.0f)
 
@@ -523,13 +515,11 @@ class ColloquyAudioTest {
         pumpUntilIdle(engine)
 
         assertEquals(listOf(progress(1, 0, false)), engine.poll(nowMillis = 0))
-        assertTrue(engine.pauseForSpeech())
-        assertTrue(engine.resume().isEmpty())
-        assertTrue(engine.poll(nowMillis = 5_000).isEmpty())
-        assertTrue(engine.poll(nowMillis = 5_999).isEmpty())
+        assertTrue(engine.duckForSpeech())
+        assertTrue(engine.poll(nowMillis = 999).isEmpty())
         assertEquals(
             listOf(ColloquyPlaybackEvent.Error("The audio output stopped responding")),
-            engine.poll(nowMillis = 6_000),
+            engine.poll(nowMillis = 1_000),
         )
         assertFalse(engine.hasActiveReply())
     }
@@ -591,7 +581,7 @@ class ColloquyAudioTest {
         assertTrue(engine.segmentEnd(1).isEmpty())
         assertTrue(engine.cancel(2).isEmpty())
         assertTrue(engine.resume().isEmpty())
-        assertFalse(engine.pauseForSpeech())
+        assertFalse(engine.duckForSpeech())
         assertFalse(engine.hasActiveReply())
         assertFalse(engine.pump().wrote)
         assertTrue(engine.poll(nowMillis = 10_000).isEmpty())
@@ -602,7 +592,7 @@ class ColloquyAudioTest {
     }
 
     @Test
-    fun captureSendsEveryFrameAndPausesBeforeSpeechStarted() {
+    fun captureSendsEveryFrameAndDucksBeforeSpeechStarted() {
         val detector = FakeSpeechDetector()
         detector.transitions.addAll(
             listOf(
@@ -622,7 +612,7 @@ class ColloquyAudioTest {
                 events.add("frame:${frame.size}")
                 true
             },
-            onPausePlayback = { events.add("pause") },
+            onDuckPlayback = { events.add("duck") },
             onSpeechStarted = { events.add("speech.started") },
             onSpeechEnded = { events.add("speech.ended") },
         )
@@ -635,7 +625,7 @@ class ColloquyAudioTest {
         assertEquals(
             listOf(
                 "frame:4",
-                "pause",
+                "duck",
                 "speech.started",
                 "frame:4",
                 "frame:4",
@@ -660,21 +650,21 @@ class ColloquyAudioTest {
                 events.add("frame")
                 false
             },
-            onPausePlayback = { events.add("pause") },
+            onDuckPlayback = { events.add("duck") },
             onSpeechStarted = { events.add("speech.started") },
             onSpeechEnded = { events.add("speech.ended") },
         )
 
         assertFalse(engine.process(shortArrayOf(1, 2), 2))
-        assertEquals(listOf("pause", "speech.started", "frame"), events)
+        assertEquals(listOf("duck", "speech.started", "frame"), events)
 
         engine.finish()
         engine.finish()
-        assertEquals(listOf("pause", "speech.started", "frame", "speech.ended"), events)
+        assertEquals(listOf("duck", "speech.started", "frame", "speech.ended"), events)
         assertEquals(1, detector.resetCount)
 
         assertFalse(engine.process(shortArrayOf(1, 2), 2))
-        assertEquals(listOf("pause", "speech.started", "frame", "speech.ended"), events)
+        assertEquals(listOf("duck", "speech.started", "frame", "speech.ended"), events)
     }
 
     @Test
@@ -741,7 +731,7 @@ class ColloquyAudioTest {
                 events.add("frame")
                 true
             },
-            onPausePlayback = { events.add("pause") },
+            onDuckPlayback = { events.add("duck") },
             onSpeechStarted = { events.add("speech.started") },
             onSpeechEnded = { events.add("speech.ended") },
         )

@@ -347,8 +347,8 @@ class ColloquyViewModel(application: Application) : AndroidViewModel(application
                     false
                 }
             },
-            onPausePlayback = {
-                if (callbacksEnabled.get()) newPlayer.pauseForSpeech()
+            onDuckPlayback = {
+                if (callbacksEnabled.get()) newPlayer.duckForSpeech()
             },
             onSpeechStarted = {
                 if (callbacksEnabled.get() &&

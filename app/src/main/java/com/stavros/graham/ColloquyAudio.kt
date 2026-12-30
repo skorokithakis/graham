@@ -44,8 +44,6 @@ private const val RECORDER_BUFFER_MILLISECONDS = 1_000
 // gaps in the stream. A flush discards it, so it adds nothing to a barge-in.
 private const val PLAYER_BUFFER_MILLISECONDS = 120
 
-// A write blocks once the track is full; the playback coroutine only checks for a pause between
-// slices, so this bounds how long a local pause can wait for the track to take the current slice.
 private const val WRITE_SLICE_MILLISECONDS = 10
 private const val WRITE_SLICE_BYTES =
     COLLOQUY_PLAYBACK_SAMPLE_RATE * BYTES_PER_SAMPLE * WRITE_SLICE_MILLISECONDS / 1000
@@ -59,11 +57,14 @@ private const val OUTPUT_STALL_TIMEOUT_MILLISECONDS = 1_000L
 private const val PLAYBACK_STALLED_MESSAGE = "The audio output stopped responding"
 private const val PLAYBACK_WRITE_FAILED_MESSAGE = "The audio track refused the reply"
 
+// Local speech only lowers the reply, so a VAD false alarm on background noise does not silence it.
+private const val SPEECH_DUCK_VOLUME = 0.25f
+
 private const val VAD_ASSET_DIR = "silero-vad"
 private const val VAD_MODEL_FILE = "silero_vad.onnx"
 
-// The local speech detector pauses playback for a barge-in; the Colloquy server decides turns and
-// recognition from the streamed audio.
+// The local speech detector ducks playback for a possible barge-in; the Colloquy server decides
+// turns and recognition from the streamed audio.
 private const val VAD_WINDOW_SIZE = 512
 private const val VAD_THRESHOLD = 0.5f
 private const val VAD_MIN_SILENCE_DURATION = 1.0f
@@ -94,7 +95,7 @@ internal interface ColloquySpeechDetector {
 
 /**
  * The capture state machine: sends every 16 kHz chunk, including silence, and turns local speech
- * detection into pause-before-started and ended messages.
+ * detection into duck-before-started and ended messages.
  *
  * The callbacks may acquire the session lock, so they run outside the engine lock; the state lock
  * only protects the detector and the speaking flag.
@@ -102,7 +103,7 @@ internal interface ColloquySpeechDetector {
 internal class ColloquyCaptureEngine(
     private val detector: ColloquySpeechDetector,
     private val onAudioFrame: (ByteArray) -> Boolean,
-    private val onPausePlayback: () -> Unit,
+    private val onDuckPlayback: () -> Unit,
     private val onSpeechStarted: () -> Unit,
     private val onSpeechEnded: () -> Unit,
 ) {
@@ -131,9 +132,9 @@ internal class ColloquyCaptureEngine(
             result
         }
         if (transition == ColloquySpeechTransition.STARTED) {
-            // Pause before announcing speech, so the message never arrives before the local sound
-            // has stopped.
-            onPausePlayback()
+            // Duck before announcing speech, so the reply is already quieter when the server hears
+            // about it.
+            onDuckPlayback()
             onSpeechStarted()
         }
         val accepted = onAudioFrame(shortPcmToLittleEndianBytes(samples, count))
@@ -141,7 +142,7 @@ internal class ColloquyCaptureEngine(
         return accepted
     }
 
-    /** Stops capture, reporting the end of an in-progress speech pause if there is one. */
+    /** Stops capture, reporting the end of an in-progress speech duck if there is one. */
     fun finish() {
         val shouldReportEnded = synchronized(lock) {
             if (isStopped) return
@@ -207,9 +208,7 @@ internal interface ColloquyAudioSink {
 
     fun playbackHeadFrames(): Long
 
-    fun pause()
-
-    fun resume()
+    fun setVolume(volume: Float)
 
     fun discardBuffered(remainPaused: Boolean)
 
@@ -301,7 +300,7 @@ private class ColloquyPlaybackSegment(
 
 /**
  * The segmented playback state machine: one 24 kHz stream, progress from the real playback head,
- * a pause count for the speech.started/playback.resume pairs, and a cancellation watermark.
+ * a duck count for the speech.started/playback.resume pairs, and a cancellation watermark.
  *
  * Output writes are done here in short slices, and every method is synchronized. Callers must
  * dispatch the returned events after the call returns: the session's callbacks run under its lock,
@@ -312,7 +311,7 @@ internal class ColloquyPlaybackEngine(
     speechSpeed: Float,
 ) {
     private var speechSpeed = speechSpeed
-    private var speechPauseCount = 0
+    private var speechDuckCount = 0
     private var cancelledThroughSegment = 0
     private val silencedTurns = mutableSetOf<Int>()
     private var lastSegmentTurn = 0
@@ -394,18 +393,18 @@ internal class ColloquyPlaybackEngine(
     @Synchronized
     fun resume(): List<ColloquyPlaybackEvent> {
         if (released || outputFailed) return emptyList()
-        if (speechPauseCount > 0) speechPauseCount--
-        resetOutputStallTracking()
-        if (speechPauseCount == 0) sink.resume()
+        if (speechDuckCount > 0) speechDuckCount--
+        if (speechDuckCount == 0) sink.setVolume(1.0f)
         return emptyList()
     }
 
     @Synchronized
-    fun pauseForSpeech(): Boolean {
+    fun duckForSpeech(): Boolean {
         if (released) return false
-        speechPauseCount++
-        resetOutputStallTracking()
-        sink.pause()
+        speechDuckCount++
+        // Noise false alarms used to silence replies for seconds. The server owns the
+        // words/timeout decision (playback.cancel and playback.resume), so the client only ducks.
+        sink.setVolume(SPEECH_DUCK_VOLUME)
         return true
     }
 
@@ -463,10 +462,6 @@ internal class ColloquyPlaybackEngine(
     @Synchronized
     fun pump(): ColloquyPumpOutcome {
         if (released || outputFailed) return ColloquyPumpOutcome(emptyList(), false)
-        if (speechPauseCount > 0) {
-            writeBlockedSegment = 0
-            return ColloquyPumpOutcome(emptyList(), false)
-        }
         val state = ownedSegment() ?: run {
             writeBlockedSegment = 0
             return ColloquyPumpOutcome(emptyList(), false)
@@ -553,7 +548,7 @@ internal class ColloquyPlaybackEngine(
                 state.writtenFrames == state.totalFrames &&
                 state.totalFrames > 0
             val writeStalled = writeBlockedSegment == state.segment
-            val canStall = speechPauseCount == 0 && (headStallAfterEnd || writeStalled)
+            val canStall = headStallAfterEnd || writeStalled
             if (canStall) {
                 if (stallSegment != state.segment) {
                     stallSegment = state.segment
@@ -600,7 +595,7 @@ internal class ColloquyPlaybackEngine(
     fun release() {
         if (released) return
         released = true
-        speechPauseCount = 0
+        speechDuckCount = 0
         segments.clear()
         resetOutputStallTracking()
         sink.release()
@@ -658,7 +653,7 @@ internal class ColloquyPlaybackEngine(
     }
 
     private fun flushOutput() {
-        sink.discardBuffered(remainPaused = speechPauseCount > 0)
+        sink.discardBuffered(remainPaused = false)
         streamHeadBaseFrames = sink.playbackHeadFrames()
         writtenSinceFlushFrames = 0L
         resetOutputStallTracking()
@@ -725,12 +720,12 @@ private class SileroColloquySpeechDetector(private val vad: Vad) : ColloquySpeec
  * The source is VOICE_COMMUNICATION on every device: the platform echo canceller only subtracts
  * the reply from the microphone when both the capture and the playback travel on the
  * communication path. Start it after `session.ready`; every chunk, silence included, is sent
- * through [onAudioFrame], and local speech detection pauses playback before sending
+ * through [onAudioFrame], and local speech detection ducks playback before sending
  * `speech.started`.
  *
  * @param onAudioFrame called on the recording thread with each 16 kHz mono 16-bit little-endian
  * PCM chunk. Returning false ends the capture loop.
- * @param onPausePlayback called before [onSpeechStarted] so the local sound has already stopped.
+ * @param onDuckPlayback called before [onSpeechStarted] so the reply volume is already lowered.
  * @param onSpeechEnded called on the recording thread when local detection goes quiet. This is
  * not a turn boundary.
  * @param onError called on the main thread when recording stops on its own.
@@ -740,7 +735,7 @@ private class SileroColloquySpeechDetector(private val vad: Vad) : ColloquySpeec
 class ColloquyAudioRecorder(
     private val context: Context,
     private val onAudioFrame: (ByteArray) -> Boolean,
-    private val onPausePlayback: () -> Unit,
+    private val onDuckPlayback: () -> Unit,
     private val onSpeechStarted: () -> Unit,
     private val onSpeechEnded: () -> Unit,
     private val onError: (String) -> Unit,
@@ -835,7 +830,7 @@ class ColloquyAudioRecorder(
         val engine = ColloquyCaptureEngine(
             detector = currentDetector,
             onAudioFrame = onAudioFrame,
-            onPausePlayback = onPausePlayback,
+            onDuckPlayback = onDuckPlayback,
             onSpeechStarted = onSpeechStarted,
             onSpeechEnded = onSpeechEnded,
         )
@@ -921,7 +916,6 @@ class ColloquyAudioRecorder(
 
 private class AndroidColloquyAudioSink(speechSpeed: Float) : ColloquyAudioSink {
     private var track: AudioTrack? = null
-    private var isPaused = false
 
     override var bufferSizeBytes: Int = 0
         private set
@@ -995,19 +989,9 @@ private class AndroidColloquyAudioSink(speechSpeed: Float) : ColloquyAudioSink {
     }
 
     @Synchronized
-    override fun pause() {
+    override fun setVolume(volume: Float) {
         val current = track ?: return
-        if (isPaused) return
-        current.pause()
-        isPaused = true
-    }
-
-    @Synchronized
-    override fun resume() {
-        val current = track ?: return
-        if (!isPaused) return
-        current.play()
-        isPaused = false
+        current.setVolume(volume)
     }
 
     @Synchronized
@@ -1016,7 +1000,6 @@ private class AndroidColloquyAudioSink(speechSpeed: Float) : ColloquyAudioSink {
         current.pause()
         current.flush()
         if (!remainPaused) current.play()
-        isPaused = remainPaused
     }
 
     @Synchronized
@@ -1035,7 +1018,6 @@ private class AndroidColloquyAudioSink(speechSpeed: Float) : ColloquyAudioSink {
     override fun release() {
         val current = track ?: return
         track = null
-        isPaused = false
         try {
             current.stop()
         } catch (_: IllegalStateException) {
@@ -1051,8 +1033,8 @@ private class AndroidColloquyAudioSink(speechSpeed: Float) : ColloquyAudioSink {
  *
  * The session's audio callbacks may be delivered with the session locked, so each method updates
  * the state machine briefly and returns; the worker owns all output writes and progress polling,
- * and dispatches progress without any of this class's locks held. Pause for local speech is
- * synchronous, because it must have silenced the output before `speech.started` is sent.
+ * and dispatches progress without any of this class's locks held. Ducking for local speech is
+ * synchronous, because the volume must be lowered before `speech.started` is sent.
  *
  * Playback uses the voice communication path so the echo canceller of [ColloquyAudioRecorder]
  * subtracts it from the open microphone. Routing and Bluetooth call mode stay with the owner's
@@ -1113,10 +1095,11 @@ class ColloquyAudioPlayer(
     }
 
     /**
-     * Pauses playback at once for local speech detection, before the caller sends
-     * `speech.started`. Each call is answered by one [onPlaybackResume].
+     * Lowers the playback volume at once for local speech detection, before the caller sends
+     * `speech.started`, while writing and progress continue. Each call is answered by one
+     * [onPlaybackResume].
      */
-    fun pauseForSpeech(): Boolean = engine.pauseForSpeech()
+    fun duckForSpeech(): Boolean = engine.duckForSpeech()
 
     /**
      * Silences the reply that is playing, as headset Next does: the current audio stops at once,

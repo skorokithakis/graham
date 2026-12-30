@@ -55,8 +55,7 @@ private class IntegrationTransport : ColloquyTransport {
 private class IntegrationAudioSink(override val bufferSizeBytes: Int) : ColloquyAudioSink {
     val output = ByteArrayOutputStream()
     var headFrames = 0L
-    var pauseCalls = 0
-    var resumeCalls = 0
+    val volumes = mutableListOf<Float>()
     val discarded = mutableListOf<Boolean>()
 
     override fun write(bytes: ByteArray, offset: Int, length: Int): Int {
@@ -66,12 +65,8 @@ private class IntegrationAudioSink(override val bufferSizeBytes: Int) : Colloquy
 
     override fun playbackHeadFrames(): Long = headFrames
 
-    override fun pause() {
-        pauseCalls++
-    }
-
-    override fun resume() {
-        resumeCalls++
+    override fun setVolume(volume: Float) {
+        volumes.add(volume)
     }
 
     override fun discardBuffered(remainPaused: Boolean) {
@@ -320,8 +315,7 @@ class ColloquyIntegrationTest {
         assertEquals("clock-1", results.getJSONObject(0).getString("id"))
         assertEquals("12:00", results.getJSONObject(0).getString("content"))
 
-        assertEquals(0, fixture.sink.pauseCalls)
-        assertEquals(0, fixture.sink.resumeCalls)
+        assertTrue(fixture.sink.volumes.isEmpty())
         assertTrue(fixture.sink.discarded.isEmpty())
         assertEquals(outputBeforeTool, fixture.sink.output.toByteArray().size)
         assertFalse(fixture.clientMessageTypes().contains("speech.started"))
@@ -424,8 +418,7 @@ class ColloquyIntegrationTest {
         assertEquals("late result", results.getJSONObject(0).getString("content"))
         assertEquals(1, toolRuns)
         assertEquals(outputBeforeResult, fixture.sink.output.toByteArray().size)
-        assertEquals(0, fixture.sink.pauseCalls)
-        assertEquals(0, fixture.sink.resumeCalls)
+        assertTrue(fixture.sink.volumes.isEmpty())
         assertTrue(fixture.sink.discarded.isEmpty())
         assertFalse(fixture.clientMessageTypes().contains("speech.started"))
         assertFalse(fixture.clientMessageTypes().contains("playback.cancel"))
@@ -477,8 +470,7 @@ class ColloquyIntegrationTest {
         assertEquals(1, fixture.resultFrames().size)
         assertEquals(1, fixture.resultBatches.size)
         assertEquals(0, fixture.releaseCount)
-        assertEquals(0, fixture.sink.pauseCalls)
-        assertEquals(0, fixture.sink.resumeCalls)
+        assertTrue(fixture.sink.volumes.isEmpty())
         assertTrue(fixture.sink.discarded.isEmpty())
         assertEquals(
             listOf(

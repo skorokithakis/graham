@@ -349,7 +349,7 @@ class ColloquySession internal constructor(
         active.sendText(colloquyInputTextMessage(text))
     }
 
-    /** Reports that local speech detection fired; the player pauses at once. */
+    /** Reports that local speech detection fired; the player lowers its volume at once. */
     fun sendSpeechStarted(): Boolean = sendActive { active ->
         active.sendText(colloquySpeechStartedMessage())
     }
