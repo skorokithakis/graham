@@ -143,18 +143,18 @@ class ColloquyAudioTest {
         assertTrue(engine.pump().wrote)
 
         assertTrue(engine.duckForSpeech())
-        assertEquals(listOf(0.25f), sink.volumes)
+        assertEquals(listOf(0.5f), sink.volumes)
         assertTrue(engine.pump().wrote)
         pumpUntilIdle(engine)
         assertArrayEquals(pcm, sink.output.toByteArray())
 
         assertTrue(engine.duckForSpeech())
-        assertEquals(listOf(0.25f, 0.25f), sink.volumes)
+        assertEquals(listOf(0.5f, 0.5f), sink.volumes)
         assertTrue(engine.resume().isEmpty())
-        assertEquals(listOf(0.25f, 0.25f), sink.volumes)
+        assertEquals(listOf(0.5f, 0.5f), sink.volumes)
 
         assertTrue(engine.resume().isEmpty())
-        assertEquals(listOf(0.25f, 0.25f, 1.0f), sink.volumes)
+        assertEquals(listOf(0.5f, 0.5f, 1.0f), sink.volumes)
     }
 
     @Test
@@ -171,7 +171,7 @@ class ColloquyAudioTest {
         engine.segmentStart(1, 2)
         assertEquals(listOf(progress(2, 0, true)), engine.segmentEnd(2))
         assertTrue(engine.resume().isEmpty())
-        assertEquals(listOf(0.25f, 1.0f), sink.volumes)
+        assertEquals(listOf(0.5f, 1.0f), sink.volumes)
     }
 
     @Test
@@ -205,10 +205,10 @@ class ColloquyAudioTest {
         assertTrue(engine.duckForSpeech())
         assertTrue(engine.cancel(3).isEmpty())
         assertEquals(listOf(false, false), sink.discardRemainPaused)
-        assertEquals(listOf(0.25f), sink.volumes)
+        assertEquals(listOf(0.5f), sink.volumes)
         assertTrue(engine.poll(nowMillis = 2_000).isEmpty())
         assertTrue(engine.resume().isEmpty())
-        assertEquals(listOf(0.25f, 1.0f), sink.volumes)
+        assertEquals(listOf(0.5f, 1.0f), sink.volumes)
     }
 
     @Test
@@ -378,10 +378,10 @@ class ColloquyAudioTest {
         assertTrue(outcome.silenced)
         assertEquals(listOf(progress(1, 0, true)), outcome.events)
         assertEquals(listOf(false), sink.discardRemainPaused)
-        assertEquals(listOf(0.25f), sink.volumes)
+        assertEquals(listOf(0.5f), sink.volumes)
 
         assertTrue(engine.resume().isEmpty())
-        assertEquals(listOf(0.25f, 1.0f), sink.volumes)
+        assertEquals(listOf(0.5f, 1.0f), sink.volumes)
     }
 
     @Test

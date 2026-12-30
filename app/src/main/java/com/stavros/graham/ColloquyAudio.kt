@@ -58,7 +58,7 @@ private const val PLAYBACK_STALLED_MESSAGE = "The audio output stopped respondin
 private const val PLAYBACK_WRITE_FAILED_MESSAGE = "The audio track refused the reply"
 
 // Local speech only lowers the reply, so a VAD false alarm on background noise does not silence it.
-private const val SPEECH_DUCK_VOLUME = 0.25f
+private const val SPEECH_DUCK_VOLUME = 0.5f
 
 private const val VAD_ASSET_DIR = "silero-vad"
 private const val VAD_MODEL_FILE = "silero_vad.onnx"
